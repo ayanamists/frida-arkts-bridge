@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.3.0';
+  const VERSION = '0.4.0';
   const MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 1;
   const BINARY_CHUNK_BYTES = 1024 * 1024;
   const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -86,21 +86,64 @@
   function normalizeTypeSelector(selector) {
     if (typeof selector === 'string') selector = { name: selector };
     if (selector === null || typeof selector !== 'object' || Array.isArray(selector))
-      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a class name or a { name, module?, file? } selector');
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a class name or a { name, module?, file?, recordName? } selector');
 
     for (const key of Object.keys(selector)) {
-      if (key !== 'name' && key !== 'module' && key !== 'file')
+      if (key !== 'name' && key !== 'module' && key !== 'file' && key !== 'recordName' && key !== 'source')
         throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown type selector field: ' + key);
     }
 
-    const { name, module, file } = selector;
+    const { name, module, file, recordName, source } = selector;
     if (typeof name !== 'string' || name.trim().length === 0)
       throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector name must be a non-empty string');
     if (module !== undefined && (typeof module !== 'string' || module.trim().length === 0))
       throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector module must be a non-empty string');
     if (file !== undefined && (typeof file !== 'string' || file.trim().length === 0))
       throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector file must be a non-empty string');
-    return { name, module, file };
+    if (recordName !== undefined && (typeof recordName !== 'string' || recordName.trim().length === 0))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector recordName must be a non-empty string');
+    if (source !== undefined && typeof source !== 'string')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector source must be a string');
+    const out = { name };
+    if (module !== undefined) out.module = module;
+    if (file !== undefined) out.file = file;
+    if (recordName !== undefined) out.recordName = recordName;
+    return out;
+  }
+
+  function normalizeModuleSelector(selector) {
+    if (typeof selector === 'string') {
+      if (selector.trim().length === 0)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Module selector must be a non-empty string');
+      return { query: selector };
+    }
+    if (selector === null || typeof selector !== 'object' || Array.isArray(selector))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a module name/path or { recordName?, module?, file?, query? } selector');
+    for (const key of Object.keys(selector)) {
+      if (key !== 'query' && key !== 'recordName' && key !== 'module' && key !== 'file')
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown module selector field: ' + key);
+    }
+    const out = {};
+    for (const key of ['query', 'recordName', 'module', 'file']) {
+      if (selector[key] !== undefined) {
+        if (typeof selector[key] !== 'string' || selector[key].trim().length === 0)
+          throw new BridgeError('ARGUMENT_MISMATCH', 'Module selector ' + key + ' must be a non-empty string');
+        out[key] = selector[key];
+      }
+    }
+    if (Object.keys(out).length === 0)
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Module selector must specify query, recordName, module, or file');
+    return out;
+  }
+
+  function createClassesProxy(useFn) {
+    return new Proxy(Object.create(null), {
+      get(_, name) {
+        if (typeof name !== 'string' || name === 'then' || name === 'toJSON' || name === 'inspect')
+          return undefined;
+        return useFn(name);
+      }
+    });
   }
 
   function normalizeChooseOptions(options) {
@@ -126,12 +169,75 @@
 
   function matchPattern(value, pattern) {
     if (pattern === undefined) return true;
+    if (typeof value !== 'string') return false;
     if (pattern instanceof RegExp || objectTag(pattern) === '[object RegExp]') return pattern.test(value);
     if (typeof pattern !== 'string')
       throw new BridgeError('ARGUMENT_MISMATCH', 'Filter pattern must be a string or RegExp');
     if (!pattern.includes('*') && !pattern.includes('?')) return value === pattern;
     const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
     return new RegExp('^' + escaped + '$').test(value);
+  }
+
+  function parseEnumerateClassesArg(filterOrCallbacks) {
+    if (filterOrCallbacks === undefined) return {};
+    if (typeof filterOrCallbacks === 'string' || objectTag(filterOrCallbacks) === '[object RegExp]') {
+      return { filter: { name: filterOrCallbacks } };
+    }
+    if (filterOrCallbacks === null || typeof filterOrCallbacks !== 'object' || Array.isArray(filterOrCallbacks))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a pattern, filter object, or callbacks object');
+    for (const key of Object.keys(filterOrCallbacks)) {
+      if (!['name', 'module', 'file', 'recordName', 'source', 'onMatch', 'onComplete'].includes(key))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown enumerateClasses option: ' + key);
+    }
+    const { onMatch, onComplete, source } = filterOrCallbacks;
+    if (onMatch !== undefined && typeof onMatch !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onMatch must be a function');
+    if (onComplete !== undefined && typeof onComplete !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete must be a function');
+    if (onComplete !== undefined && onMatch === undefined)
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete requires onMatch');
+    if (source !== undefined && !['all', 'runtime', 'registered'].includes(source))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses source must be "all", "runtime", or "registered"');
+    return {
+      source,
+      onMatch,
+      onComplete,
+      filter: {
+        name: filterOrCallbacks.name,
+        module: filterOrCallbacks.module,
+        file: filterOrCallbacks.file,
+        recordName: filterOrCallbacks.recordName
+      }
+    };
+  }
+
+  function parseEnumerateModulesArg(filterOrCallbacks) {
+    if (filterOrCallbacks === undefined) return {};
+    if (typeof filterOrCallbacks === 'string' || objectTag(filterOrCallbacks) === '[object RegExp]') {
+      return { queryPattern: filterOrCallbacks };
+    }
+    if (filterOrCallbacks === null || typeof filterOrCallbacks !== 'object' || Array.isArray(filterOrCallbacks))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a pattern, filter object, or callbacks object');
+    for (const key of Object.keys(filterOrCallbacks)) {
+      if (!['recordName', 'module', 'file', 'onMatch', 'onComplete'].includes(key))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown enumerateModules option: ' + key);
+    }
+    const { onMatch, onComplete } = filterOrCallbacks;
+    if (onMatch !== undefined && typeof onMatch !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateModules onMatch must be a function');
+    if (onComplete !== undefined && typeof onComplete !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateModules onComplete must be a function');
+    if (onComplete !== undefined && onMatch === undefined)
+      throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateModules onComplete requires onMatch');
+    return {
+      onMatch,
+      onComplete,
+      filter: {
+        recordName: filterOrCallbacks.recordName,
+        module: filterOrCallbacks.module,
+        file: filterOrCallbacks.file
+      }
+    };
   }
 
   function propertyName(name) {
@@ -688,6 +794,7 @@
     constructor(bridge, scope) {
       this._bridge = bridge;
       this._scope = scope;
+      this.classes = createClassesProxy(name => this._bridge._use(name, this._scope));
     }
     get lastExecution() { return this._bridge.lastExecution; }
     capabilities() { return this._bridge.capabilities(); }
@@ -704,6 +811,8 @@
     takeHeapSnapshot() { return this._bridge.takeHeapSnapshot(); }
     enumerateClasses(filter) { return this._bridge.enumerateClasses(filter); }
     enumerateTypes(filter) { return this._bridge.enumerateTypes(filter); }
+    enumerateModules(filter) { return this._bridge.enumerateModules(filter); }
+    module(selector) { return this._bridge._module(selector, this._scope); }
     use(selector) { return this._bridge._use(selector, this._scope); }
     choose(selector, options) { return this._bridge._choose(selector, options, this._scope); }
     global() { return this._bridge._global(this._scope); }
@@ -755,6 +864,7 @@
         }
       });
       this.lastExecution = null;
+      this.classes = createClassesProxy(name => this.use(name));
     }
     _ambientScope() {
       return this._activePerformCount === 1 && this._currentAmbientScope && !this._currentAmbientScope._disposed
@@ -869,39 +979,15 @@
     }
     choose(selector, options) { return this._choose(selector, options, this._ambientScope()); }
     async enumerateClasses(filterOrCallbacks) {
-      let filter;
-      let onMatch;
-      let onComplete;
-      if (filterOrCallbacks !== undefined) {
-        if (typeof filterOrCallbacks === 'string' || objectTag(filterOrCallbacks) === '[object RegExp]') {
-          filter = { name: filterOrCallbacks };
-        } else if (filterOrCallbacks !== null && typeof filterOrCallbacks === 'object' && !Array.isArray(filterOrCallbacks)) {
-          for (const key of Object.keys(filterOrCallbacks)) {
-            if (!['name', 'module', 'file', 'onMatch', 'onComplete'].includes(key))
-              throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown enumerateClasses option: ' + key);
-          }
-          onMatch = filterOrCallbacks.onMatch;
-          onComplete = filterOrCallbacks.onComplete;
-          if (onMatch !== undefined && typeof onMatch !== 'function')
-            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onMatch must be a function');
-          if (onComplete !== undefined && typeof onComplete !== 'function')
-            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete must be a function');
-          if (onComplete !== undefined && onMatch === undefined)
-            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete requires onMatch');
-          filter = {
-            name: filterOrCallbacks.name,
-            module: filterOrCallbacks.module,
-            file: filterOrCallbacks.file
-          };
-        } else {
-          throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a pattern, filter object, or callbacks object');
-        }
-      }
-      const types = await this._request({ operation: 'heap.types' });
+      const { filter, source, onMatch, onComplete } = parseEnumerateClassesArg(filterOrCallbacks);
+      const request = { operation: 'heap.types' };
+      if (source !== undefined) request.source = source;
+      const types = await this._request(request);
       const matched = filter === undefined ? types : types.filter(item =>
         matchPattern(item.name, filter.name) &&
         matchPattern(item.module, filter.module) &&
-        matchPattern(item.file, filter.file));
+        matchPattern(item.file, filter.file) &&
+        matchPattern(item.recordName, filter.recordName));
       if (onMatch === undefined) return matched;
       for (const item of matched) {
         if (await onMatch(item) === 'stop') break;
@@ -909,6 +995,28 @@
       if (onComplete !== undefined) await onComplete();
     }
     enumerateTypes(filterOrCallbacks) { return this.enumerateClasses(filterOrCallbacks); }
+    async enumerateModules(filterOrCallbacks) {
+      const { queryPattern, filter, onMatch, onComplete } = parseEnumerateModulesArg(filterOrCallbacks);
+      const modules = await this._request({ operation: 'vm.modules' });
+      const matched = queryPattern !== undefined
+        ? modules.filter(item => matchPattern(item.recordName, queryPattern) || matchPattern(item.file, queryPattern))
+        : filter === undefined ? modules : modules.filter(item =>
+            matchPattern(item.recordName, filter.recordName) &&
+            matchPattern(item.module, filter.module) &&
+            matchPattern(item.file, filter.file));
+      if (onMatch === undefined) return matched;
+      for (const item of matched) {
+        if (await onMatch(item) === 'stop') break;
+      }
+      if (onComplete !== undefined) await onComplete();
+    }
+    _module(selector, scope) {
+      return this._valueRequest({
+        operation: 'vm.module.exports',
+        selector: normalizeModuleSelector(selector)
+      }, scope ?? this._ambientScope());
+    }
+    module(selector) { return this._module(selector, this._ambientScope()); }
     _use(selector, scope) {
       return this._valueRequest({
         operation: 'heap.type.use', selector: normalizeTypeSelector(selector)
@@ -1220,8 +1328,22 @@
     releaseDiscovered: method => getDefaultConnection().releaseDiscovered(method),
     invoke: (method, args) => getDefaultConnection().invoke(method, args),
     takeHeapSnapshot: () => getDefaultConnection().takeHeapSnapshot(),
-    enumerateClasses: filterOrCallbacks => getDefaultConnection().enumerateClasses(filterOrCallbacks),
-    enumerateTypes: filterOrCallbacks => getDefaultConnection().enumerateTypes(filterOrCallbacks),
+    async enumerateClasses(filterOrCallbacks) {
+      parseEnumerateClassesArg(filterOrCallbacks);
+      return getDefaultConnection().enumerateClasses(filterOrCallbacks);
+    },
+    enumerateTypes(filterOrCallbacks) {
+      return api.enumerateClasses(filterOrCallbacks);
+    },
+    async enumerateModules(filterOrCallbacks) {
+      parseEnumerateModulesArg(filterOrCallbacks);
+      return getDefaultConnection().enumerateModules(filterOrCallbacks);
+    },
+    async module(selector) {
+      normalizeModuleSelector(selector);
+      return getDefaultConnection().module(selector);
+    },
+    classes: createClassesProxy(name => api.use(name)),
     async use(selector) {
       normalizeTypeSelector(selector);
       return getDefaultConnection().use(selector);

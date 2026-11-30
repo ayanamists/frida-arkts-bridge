@@ -42,8 +42,18 @@ struct LegacyHeapAbi {
   Address classAddressMask;
   Address nonHeapObjectTag;
   uint32_t classPrototype;
+  uint32_t classConstructor;
   uint8_t firstJsObject;
   uint8_t jsProxy;
+  uint8_t jsFunctionFirst;
+  uint8_t jsFunctionLast;
+  uint8_t jsApiFunction;
+  uint8_t sourceTextModule;
+  size_t jsFunctionModule;
+  size_t moduleLocalExports;
+  size_t moduleIndirectExports;
+  size_t moduleNameDictionary;
+  size_t moduleRecordNamePtr;
   const LocalSpace *spaces;
   size_t spaceCount;
 };
@@ -55,6 +65,11 @@ struct Runtime {
   Address (*newHandle)(void *, Address);
   napi_value (*toNapiValue)(napi_env, Address);
   bool (*hasCommonRuntime)();
+  Address (*newObject)(const void *);
+  void (*enterDebuggerManaged)(void *, const void *);
+  void (*exitDebuggerManaged)(void *);
+  void (*getLocalExportVariables)(const void *, Address *, const Address *, bool);
+  void (*getIndirectExportVariables)(const void *, Address *, const Address *);
 
   template<typename T>
   T Entry(size_t offset) const {

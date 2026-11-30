@@ -231,12 +231,43 @@ runtime captures again, they disappear; the older view remains historical
 data. It also finds the unregistered class's private function metadata. Raw
 heap contents are not included in the acceptance report.
 
-## Type catalog and object values
+## Runtime class & module discovery and object values
 
-`ArkTS.enumerateClasses(filter?)` (alias `enumerateTypes`) lists constructors by
-`name`, `module`, and `file`, with optional string/glob (`*`/`?`), `RegExp`,
-`{ name?, module?, file? }` filters, or `{ onMatch, onComplete }` streaming.
-`ArkTS.use(selector)` resolves a class with the same selector rules as `choose()`.
+On supported stock VMs (check `capabilities().runtimeClassDiscovery` and
+`capabilities().runtimeModuleExports`), the bridge walks the ArkVM heap
+directly—with **zero `registerHeapType` registration**—to discover all loaded
+ArkTS `class`es, `@Component struct`s (including `@Entry` pages), ArkUI
+framework classes (such as `ViewPU`), and loaded ES `SourceTextModule`s.
+`ArkTS.enumerateClasses(filter?)` (alias `enumerateTypes`) lists the
+deduplicated union of registered and runtime-discovered constructors by
+`name`, `module`, `file`, `recordName`, and `source` (`'app-registration'` or
+`'vm-runtime'`), with optional string/glob (`*`/`?`), `RegExp`,
+`{ name?, module?, file?, recordName?, source?: 'all' | 'runtime' | 'registered' }`
+filters, or `{ onMatch, onComplete }` streaming.
+
+`ArkTS.use(selector)` and `ArkTS.classes.<Name>` resolve any loaded or
+registered class with the same selector rules as `choose()` (supporting
+`recordName` disambiguation and extension-insensitive `.ets` `file` matching).
+`ArkTS.enumerateModules(filter?)` lists loaded ES modules (`{ recordName,
+module?, file? }`), and `ArkTS.module(selector)` returns a live `LiveObject`
+view of a module's exported bindings (local and indirect exports, including
+`default` and `@ohos:` kits).
+
+```js
+await ArkTS.perform(async ark => {
+  // Zero registration needed for loaded App & framework classes:
+  const abilities = await ark.choose('EntryAbility');
+  const pages = await ark.choose('Index');
+  const EntryAbility = await ark.classes.EntryAbility;
+
+  // Inspect loaded ES module exports directly:
+  const taskMod = await ark.module('TaskStore');
+  const TaskStore = await taskMod.$get('TaskStore');
+  const tasks = await TaskStore.load();
+  console.log(abilities.length, pages.length, EntryAbility.$className, await tasks.$get('length'));
+});
+```
+
 `ArkTS.global()` returns a live handle to `globalThis`. A function handle exposes
 static methods directly, `$new(...args)` (alias `$create`) runs the constructor,
 and `$call(...args)` / `$apply(thisArg, args)` invoke the function.
@@ -244,11 +275,8 @@ and `$call(...args)` / `$apply(thisArg, args)` invoke the function.
 calls the superclass implementation on the current receiver.
 `object.$discoverMethods()` returns session-scoped method IDs with declaring depth.
 
-The demo runs `tools/prepare-type-catalog.cjs` with the SDK's ArkTS parser.
-The tool indexes named `class` and non-`@Entry` `@Component` `struct`
-declarations in staged source copies and exported classes/components across one
-or more business directories (`--business`), while deferring `@Entry` pages so
-they are not imported prematurely before window creation.
+For environments without stock heap scanning, `tools/prepare-type-catalog.cjs`
+remains available as an optional build-time fallback catalog.
 
 ```js
 await ArkTS.perform(async ark => {
@@ -351,8 +379,11 @@ and `arktsStack` properties on `BridgeError` when available.
 | `SNAPSHOT_INVALID` | Snapshot released or owned by another session |
 | `SNAPSHOT_FORMAT` | Invalid heap graph schema or references |
 | `LIVE_HEAP_CHOOSE_UNSUPPORTED` | The VM has no enabled live heap query |
-| `HEAP_TYPE_NOT_FOUND` | No registered class matches the selector |
-| `AMBIGUOUS_HEAP_TYPE` | More than one registered class matches the selector |
+| `RUNTIME_DISCOVERY_UNSUPPORTED` | Stock VM runtime class/module discovery or export inspection is unavailable |
+| `HEAP_TYPE_NOT_FOUND` | No loaded or registered class matches the selector |
+| `AMBIGUOUS_HEAP_TYPE` | More than one class matches the selector |
+| `MODULE_NOT_FOUND` | No loaded ES module matches the selector |
+| `AMBIGUOUS_MODULE` | More than one loaded ES module matches the selector |
 | `LIVE_HEAP_QUERY_FAILED` | The runtime rejected the query or returned an invalid match |
 | `OBJECT_HANDLE_INVALID` | A live object handle has been released or belongs to another session |
 

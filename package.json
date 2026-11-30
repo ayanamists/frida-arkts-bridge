@@ -1,6 +1,6 @@
 {
   "name": "frida-arkts-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "ArkTS runtime interop from Frida",
   "main": "index.js",
   "license": "SEE LICENSE IN COPYING",

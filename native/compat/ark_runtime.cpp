@@ -45,8 +45,18 @@ constexpr LegacyHeapAbi kMate70Heap {
   /* classAddressMask */ 0xffffffffffff,
   /* nonHeapObjectTag */ 0xffff000000000007,
   /* classPrototype */ (1u << 11) | (1u << 21),
+  /* classConstructor */ (1u << 9) | (1u << 21),
   /* firstJsObject */ 6,
   /* jsProxy */ 0x97,
+  /* jsFunctionFirst */ 0x0c,
+  /* jsFunctionLast */ 0x20,
+  /* jsApiFunction */ 0x0d,
+  /* sourceTextModule */ 0xcb,
+  /* jsFunctionModule */ 0x68,
+  /* moduleLocalExports */ 0x30,
+  /* moduleIndirectExports */ 0x38,
+  /* moduleNameDictionary */ 0x48,
+  /* moduleRecordNamePtr */ 0x98,
   kMate70Spaces,
   std::size(kMate70Spaces)
 };
@@ -120,6 +130,15 @@ Address ModuleBase(const void *symbol) {
 std::optional<Runtime> ResolveLoadedRuntime(void *ark) {
   void *newHandle = dlsym(ark, "_ZN5panda10ecmascript15EcmaHandleScope9NewHandleEPNS0_8JSThreadEm");
   void *hasCommonRuntime = dlsym(ark, "_ZN6common11BaseRuntime18HasBeenInitializedEv");
+  void *newObject = dlsym(ark, "_ZN5panda9ObjectRef3NewEPKNS_10ecmascript6EcmaVME");
+  void *enterDebuggerManaged = dlsym(ark,
+      "_ZN5panda10ecmascript7tooling11DebuggerApi20DebuggerManagedScopeC2EPKNS0_6EcmaVME");
+  void *exitDebuggerManaged = dlsym(ark,
+      "_ZN5panda10ecmascript7tooling11DebuggerApi20DebuggerManagedScopeD2Ev");
+  void *getLocalExportVariables = dlsym(ark,
+      "_ZN5panda10ecmascript7tooling11DebuggerApi23GetLocalExportVariablesEPKNS0_6EcmaVMERNS_5LocalINS_9ObjectRefEEERKNS0_8JSHandleINS0_13JSTaggedValueEEEb");
+  void *getIndirectExportVariables = dlsym(ark,
+      "_ZN5panda10ecmascript7tooling11DebuggerApi26GetIndirectExportVariablesEPKNS0_6EcmaVMERNS_5LocalINS_9ObjectRefEEERKNS0_8JSHandleINS0_13JSTaggedValueEEE");
   void *getVm = dlsym(RTLD_DEFAULT, "_ZNK15ArkNativeEngine9GetEcmaVmEv");
   void *toNapiValue = dlsym(RTLD_DEFAULT,
       "_ZN15ArkNativeEngine19ArkValueToNapiValueEP10napi_env__N5panda5LocalINS2_10JSValueRefEEE");
@@ -137,7 +156,12 @@ std::optional<Runtime> ResolveLoadedRuntime(void *ark) {
         reinterpret_cast<decltype(Runtime::getVm)>(getVm),
         reinterpret_cast<decltype(Runtime::newHandle)>(newHandle),
         reinterpret_cast<decltype(Runtime::toNapiValue)>(toNapiValue),
-        reinterpret_cast<decltype(Runtime::hasCommonRuntime)>(hasCommonRuntime)
+        reinterpret_cast<decltype(Runtime::hasCommonRuntime)>(hasCommonRuntime),
+        reinterpret_cast<decltype(Runtime::newObject)>(newObject),
+        reinterpret_cast<decltype(Runtime::enterDebuggerManaged)>(enterDebuggerManaged),
+        reinterpret_cast<decltype(Runtime::exitDebuggerManaged)>(exitDebuggerManaged),
+        reinterpret_cast<decltype(Runtime::getLocalExportVariables)>(getLocalExportVariables),
+        reinterpret_cast<decltype(Runtime::getIndirectExportVariables)>(getIndirectExportVariables)
       };
     }
   }

@@ -481,3 +481,102 @@ rpc.exports.ergonomics = async function () {
     ArkTS.close();
   }
 };
+
+rpc.exports.runtimeDiscovery = async function () {
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+  async function expectCode(fn, code) {
+    let err;
+    try { await fn(); } catch (e) { err = e; }
+    assert(err?.code === code, 'Expected error ' + code + ', got ' + err);
+  }
+
+  ArkTS.configure({ timeout: 20000 });
+  try {
+    const caps = await ArkTS.capabilities();
+    assert(caps.runtimeClassDiscovery === true, 'Expected runtimeClassDiscovery=true');
+    assert(caps.runtimeModuleDiscovery === true, 'Expected runtimeModuleDiscovery=true');
+    assert(caps.runtimeModuleExports === true, 'Expected runtimeModuleExports=true');
+
+    // 1. Confirm EntryAbility and Index are NOT explicitly registered.
+    const registered = await ArkTS.enumerateClasses({ source: 'registered' });
+    assert(!registered.some(c => c.name === 'EntryAbility'), 'EntryAbility must not be pre-registered');
+    assert(!registered.some(c => c.name === 'Index'), 'Index must not be pre-registered');
+
+    // 2. Full runtime scan discovers unregistered App classes, @Entry struct, and framework classes.
+    const runtime = await ArkTS.enumerateClasses({ source: 'runtime' });
+    assert(runtime.length > registered.length, 'Expected runtime scan to discover unloaded-catalog classes');
+    const abilityMeta = runtime.find(c => c.name === 'EntryAbility' && c.module === 'entry');
+    const indexMeta = runtime.find(c => c.name === 'Index' && c.module === 'entry');
+    const viewPuMeta = runtime.find(c => c.name === 'ViewPU');
+    assert(abilityMeta?.source === 'vm-runtime' && abilityMeta.file === 'ets/entryability/EntryAbility',
+      'Missing unregistered EntryAbility in runtime scan: ' + JSON.stringify(abilityMeta));
+    assert(indexMeta?.source === 'vm-runtime' && indexMeta.file === 'ets/pages/Index',
+      'Missing unregistered Index in runtime scan: ' + JSON.stringify(indexMeta));
+    assert(viewPuMeta?.source === 'vm-runtime', 'Missing ArkUI framework class ViewPU in runtime scan');
+
+    // 3. Merged enumerateClasses deduplicates registered + runtime classes cleanly.
+    const merged = await ArkTS.enumerateClasses();
+    const taskEntries = merged.filter(c => c.name === 'Task' && c.module === 'entry');
+    assert(taskEntries.length === 1 && taskEntries[0].recordName?.endsWith('/entry/ets/model/TaskStore'),
+      'Registered Task was not deduplicated/enriched with runtime recordName: ' + JSON.stringify(taskEntries));
+
+    // 4. Use & choose unregistered classes directly via ArkTS.classes / use() / choose() / ViewPU subclasses.
+    const summary = await ArkTS.perform(async ark => {
+      const EntryAbility = await ark.classes.EntryAbility;
+      assert(EntryAbility.$className === 'EntryAbility', 'ArkTS.classes.EntryAbility mismatch');
+      const abilities = await ark.choose('EntryAbility');
+      assert(abilities.length === 1, 'Expected 1 live EntryAbility, got ' + abilities.length);
+      assert(await abilities[0].$get('gadgetEnabled') === true, 'EntryAbility.gadgetEnabled mismatch');
+      assert(await abilities[0].$instanceOf('EntryAbility') === true, 'EntryAbility $instanceOf failed');
+
+      const IndexCtor = await ark.classes.Index;
+      assert(IndexCtor.$className === 'Index', 'ArkTS.classes.Index mismatch');
+      const pages = await ark.choose('Index');
+      assert(pages.length === 1, 'Expected 1 live Index page without registration, got ' + pages.length);
+      assert(await pages[0].$instanceOf('ViewPU') === true, 'Index should be instanceOf ViewPU');
+
+      const views = await ark.choose('ViewPU');
+      assert(views.some(v => v.$className === 'Index'), 'Subclass choose(ViewPU) did not include live Index');
+
+      // 5. Enumerate loaded ES modules and inspect live exports (named, default, and @ohos kit).
+      const modules = await ark.enumerateModules();
+      assert(modules.some(m => m.file === 'ets/entryability/EntryAbility'), 'Missing EntryAbility module');
+      assert(modules.some(m => m.file === 'ets/model/TaskStore'), 'Missing TaskStore module');
+      assert(modules.some(m => m.file === 'ets/pages/Index'), 'Missing Index module');
+      assert(modules.some(m => m.recordName === '@ohos:app.ability.UIAbility'), 'Missing @ohos UIAbility module');
+
+      const abilityMod = await ark.module('EntryAbility');
+      const abilityDefault = await abilityMod.$get('default');
+      assert(await abilityDefault.$sameObject(EntryAbility) === true, 'EntryAbility default export identity mismatch');
+
+      const taskMod = await ark.module('TaskStore');
+      const taskModKeys = await taskMod.$keys();
+      assert(taskModKeys.includes('Task') && taskModKeys.includes('TaskStore'),
+        'Unexpected TaskStore module keys: ' + JSON.stringify(taskModKeys));
+      const TaskStoreExport = await taskMod.$get('TaskStore');
+      const loadedTasks = await TaskStoreExport.load();
+      assert(await loadedTasks.$get('length') >= 0, 'TaskStore.load() via module export failed');
+
+      await expectCode(() => ark.module('NonExistentModuleXYZ'), 'MODULE_NOT_FOUND');
+
+      return {
+        runtimeClassCount: runtime.length,
+        registeredClassCount: registered.length,
+        moduleCount: modules.length,
+        unregisteredEntryAbility: true,
+        unregisteredIndex: true,
+        viewPuSubclassCount: views.length,
+        moduleExportsVerified: true
+      };
+    });
+
+    const finalCaps = await ArkTS.capabilities();
+    assert(finalCaps.liveObjectHandles === 0,
+      'runtimeDiscovery leaked live handles: ' + finalCaps.liveObjectHandles);
+    return summary;
+  } finally {
+    ArkTS.close();
+  }
+};
