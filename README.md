@@ -1,4 +1,4 @@
-# Experimental ArkTS bridge
+# frida-arkts-bridge
 
 This is an independent bridge layer. It does not add ArkTS runtime assumptions
 to Gum, require Native Interceptor, or generate executable callbacks. Its first
@@ -13,6 +13,10 @@ for inspecting live objects and calling their methods. A prepared catalog
 exposes constructors and their methods across App modules.
 
 ## Integration
+
+Run the standalone JavaScript tests with `npm test`. Load `index.js` in a
+Frida script running inside the App's embedded Gadget. The device-side
+bridge is built with the OHOS Native SDK and packaged with that App.
 
 Build this directory with the App's OHOS Native CMake toolchain, e.g. using
 `add_subdirectory`, and package `libarktsbridge.so`. The `types/` directory is an
