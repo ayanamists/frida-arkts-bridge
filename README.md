@@ -147,55 +147,60 @@ interpreted as memory addresses.
 
 ## Live instance selection
 
+`ArkTS.available` checks synchronously whether the bridge library is loaded and
+ready under `code_signing: "required"` without opening a session.
+
 `ArkTS.choose('Foo')` and `ArkTS.choose({ name: 'Foo' })` submit the same type
 selector using the script's default bridge connection. An explicit connection
-also accepts either form through `bridge.choose(selector)`.
+also accepts either form through `bridge.choose(selector, options)`.
 
 `module` optionally narrows the selector to a HarmonyOS application module
 such as `entry`. `file` optionally narrows it to the declaring source file.
 Omitting `module` leaves it unfiltered within the selected ArkTS environment.
 
 The App registers each queryable class and its declaring module and file
-with `registerHeapType({ name, module, file }, Class)`. The bridge holds the
+with `registerHeapType({ name, module, file }, Class)` (or calls `bridge.attach()`
+to bind the environment for `ArkTS.global()` and root discovery). The bridge holds the
 class prototype to resolve selectors. When a short name resolves to more than
-one class, specify the module or file. The query scans the selected VM's
-local heap for objects whose immediate prototype is the registered class
-prototype. Subclass instances have a different prototype.
+one class, specify the module or file. On supported stock VMs, `choose()` matches
+subclasses by default (`{ subclasses: true }`); pass `{ subclasses: false }` for
+exact prototype matches only. Optional `{ limit }` caps returned matches, and
+`{ onMatch, onComplete }` streams matches and releases unvisited handles immediately
+when `onMatch` returns `'stop'`.
 
 ```js
-const bridge = ArkTS.connect();
-try {
-  const objects = await bridge.choose({ name: 'HeapOnlyEntity', module: 'entry' });
-  try {
-    for (const object of objects) {
-      console.log((await object.inspect()).members);
-      console.log(await object.reveal());
-    }
-  } finally {
-    await Promise.all(objects.map(object => object.release()));
+await ArkTS.perform(async ark => {
+  const objects = await ark.choose({ name: 'HeapOnlyEntity', module: 'entry' });
+  for (const object of objects) {
+    console.log(object.$className, (await object.$inspect()).members);
+    console.log(await object.reveal());
   }
-} finally {
-  bridge.close();
-}
+});
 ```
 
-Each returned handle owns a strong NAPI reference. Call methods directly with
-`await object.method(arg)`.
-Method names are resolved on the ArkTS thread when called. Use
-`await object.invoke(name, args)` for names reserved by the handle or by
-JavaScript, such as `inspect`, `release`, `then`, and `toJSON`.
-`object.inspect()` returns
-`{ members, truncated }` for the object's current properties and its custom
-prototypes. Each member has a `name`, `kind` and `declaringDepth`. Depth 0
-means an own property. Data properties include `valueType` and a `value`
-when it fits the scalar transport. Large strings are marked
-`valueOmitted`. Objects and arrays include their type only. An accessor
-reports its `getter` and `setter` flags without evaluating them. Ordinary
-string-keyed properties are supported, including those compiled from ArkTS
-`private` declarations. The result is bounded to 64 members.
+Each returned handle owns a strong NAPI reference. Call ArkTS methods directly
+with `await object.method(arg)` — including names like `get`, `set`, `release`,
+`inspect`, `invoke`, `create`, `call`, and `wait`. Bridge operations live under
+the `$` prefix (`$inspect`, `$dump`, `$get`, `$set`, `$has`, `$delete`, `$keys`,
+`$invoke`, `$invokeSuper`, `$super`, `$sameObject`, `$equals`, `$instanceOf`,
+`$toString`, `$bytes`, `$writeBytes`, `$retain`, `$release`, `$discoverMethods`,
+plus `$id`, `$kind`, `$className`, and `$byteLength`). Only JS protocol probes
+(`then`, `toJSON`) and synchronous `toString()` stay unprefixed; use
+`await object.$invoke('then')` or `await object.$toString()` to invoke those on
+ArkTS.
 
-Release the handle explicitly or close its session. Inspecting or invoking
-through a released handle fails with `OBJECT_HANDLE_INVALID`.
+`object.$inspect(options?)` returns `{ className, members, truncated }` for the
+object's properties and custom prototypes, supporting `{ ownOnly, offset, limit,
+maxStringBytes, maxDepth }`. Each member has `name`, `kind`, and `declaringDepth`
+(0 = own property). Ordinary accessors report `getter`/`setter` flags without
+evaluating them. `object.$dump(options?)` returns a bounded plain-JS snapshot of
+own data fields in a single round-trip without evaluating getters.
+
+Handles created inside `ArkTS.perform(async ark => { ... })` are batch-released
+automatically when the scope exits unless preserved with `object.$retain()` or
+`ArkTS.retain(object)`. Each handle also binds `Script.bindWeak` to queue
+native reference cleanup on GC. Explicit `$release()` or `close()` invalidates
+immediately; subsequent operations fail with `OBJECT_HANDLE_INVALID`.
 
 On Mate 70 firmware `6.1.0.135(SP8C00E120R9P8)`, the App packages the
 bridge as a Native library. The query runs on the registering ArkTS thread
@@ -228,68 +233,62 @@ heap contents are not included in the acceptance report.
 
 ## Type catalog and object values
 
-`bridge.enumerateTypes()` lists constructors by `name`, `module`, and `file`.
-`bridge.use(selector)` resolves a class with the same selector rules as
-`choose()`. A function handle exposes its static methods directly and
-`create(...args)` runs the constructor. `object.discoverMethods()` returns
-session-scoped method IDs with their declaring depth. Pass an ID to
-`bridge.invokeDiscovered(id, args)` to call that implementation on the
-original receiver, including a base implementation overridden by a subclass.
+`ArkTS.enumerateClasses(filter?)` (alias `enumerateTypes`) lists constructors by
+`name`, `module`, and `file`, with optional string/glob (`*`/`?`), `RegExp`,
+`{ name?, module?, file? }` filters, or `{ onMatch, onComplete }` streaming.
+`ArkTS.use(selector)` resolves a class with the same selector rules as `choose()`.
+`ArkTS.global()` returns a live handle to `globalThis`. A function handle exposes
+static methods directly, `$new(...args)` (alias `$create`) runs the constructor,
+and `$call(...args)` / `$apply(thisArg, args)` invoke the function.
+`object.$super.method(...args)` (or `object.$invokeSuper(name, args, { depth? })`)
+calls the superclass implementation on the current receiver.
+`object.$discoverMethods()` returns session-scoped method IDs with declaring depth.
 
 The demo runs `tools/prepare-type-catalog.cjs` with the SDK's ArkTS parser.
-The tool generates type registrations for named classes, including private
-module declarations in staged source copies, and imports exported classes
-from the selected App model directory. The App calls the generated registrar
-on its owning thread. It explicitly registers the generated ArkUI page class
-in `aboutToAppear()`. Other packages can use the same staged-source
-preparation or register constructors with `registerHeapType()`. The covered
-method set is the runtime properties of those classes, their instances and
-known roots, including property-backed private methods. Optimized-away or
-unexposed lexical declarations and private slots require other preparation.
+The tool indexes named `class` and non-`@Entry` `@Component` `struct`
+declarations in staged source copies and exported classes/components across one
+or more business directories (`--business`), while deferring `@Entry` pages so
+they are not imported prematurely before window creation.
 
 ```js
-const bridge = ArkTS.connect();
-try {
-  const Task = await bridge.use({ name: 'Task', module: 'entry' });
-  const task = await Task.create('example', 'Check M3A');
-  await task.set('completed', true);
-  console.log(await task.get('title'));
-} finally {
-  bridge.close();
-}
+await ArkTS.perform(async ark => {
+  const Task = await ark.use({ name: 'Task', module: 'entry' });
+  const task = await Task.$new('example', 'Check M3A');
+  await task.$set('completed', true);
+  console.log(await task.$get('title'));
+});
 ```
 
-An object, array or function returned by ArkTS is a reference to the original
-value. Use `get(name)` or `set(name, value)` for property access. Arrays also
-accept numeric indices and return a bounded slice through
-`items(offset = 0, limit = 256)`. A function value can be invoked with
-`call(...args)`. Passing a handle back to its own session preserves the
-referent. Independent handles to the same object may be released separately.
-`sameObject(other)` compares referents in the owning VM.
+An object, array, binary buffer, or function returned by ArkTS is a reference
+to the original value. Use `$get(name)` / `$set(name, value)` / `$has(name)` /
+`$delete(name)` / `$keys()` for property access. Arrays return slices through
+`$items(offset = 0, limit = 1024)`. Binary views (`ArrayBuffer`, `TypedArray`,
+`DataView`) expose `$byteLength`, `$bytes(offset?, length?)`, and
+`$writeBytes(data, offset?)`. Passing a handle back to its own session preserves
+the referent. `$sameObject(other)` (alias `$equals`) compares referents in the
+owning VM; `$instanceOf(target)` checks prototype ancestry.
 
-Plain Gadget arrays and records are copied as data when passed as arguments.
-Their nested values can include references from the same session. The
-transport preserves null and undefined and rejects cycles and accessors in
-copied arguments. Registered M2A signatures through `bridge.invoke(id, args)`
-continue to accept the declared scalar subset.
+Object-layer marshaling supports finite numbers, `NaN`, `Infinity`, `-Infinity`,
+`-0`, `BigInt`, `Uint8Array` / `ArrayBuffer` / `TypedArray` / `DataView`, `Date`,
+`RegExp`, `null`, `undefined`, live references, callbacks, plain arrays, and
+plain records. Registered M2A signatures through `bridge.invoke(id, args)`
+continue to enforce the declared scalar subset.
 
 ## Promises and callbacks
 
 A method returning an ArkTS Promise normally waits for its settlement and
 yields the resolved value. A rejection produces `ARKTS_REJECTION` with
-its message. With `object.invoke(name, args, { await: false })`, the result
-is a live Promise handle. Call its `wait()` to await settlement and
-`release()` to drop the reference. Reading a Promise-valued property
-returns a live Promise handle.
+its message and structured `arktsName`, `arktsCode`, and `arktsStack` fields
+when present (including HarmonyOS `BusinessError.code`). With
+`object.$invoke(name, args, { await: false })`, the result is a live Promise
+handle: call `$wait()` to await settlement and `$release()` to drop it.
 
-`await bridge.callback(fn)` creates an asynchronous Gadget callback for
+`await ArkTS.callback(fn)` creates an asynchronous Gadget callback for
 use as an ArkTS argument. The ArkTS side invokes a precompiled NAPI function
-that returns a Promise. It queues the callback arguments for Gadget, which
-runs `fn` and sends its result or rejection back to that Promise. The handler
-can await calls back into ArkTS while the originating invocation is pending.
-Live argument handles received by the handler follow normal release rules.
-Releasing the callback or closing the session invalidates it and rejects
-its pending invocations.
+that returns a Promise. A lightweight native pending-callback counter avoids
+submitting idle `callback.take` requests to the UI thread when no callbacks are
+queued. Live argument handles follow normal release rules. Releasing the
+callback or closing the session invalidates it and rejects pending invocations.
 
 ## Call path and lifecycle
 
@@ -323,12 +322,16 @@ destroyed from the Gadget thread. Session invalidation itself is immediate.
 
 ## Types, errors and limits
 
-Scalar parameters and results support finite JS numbers except negative zero,
-strings, booleans and null. Non-finite numbers and negative zero are rejected
-instead of allowing JSON to silently change their values. Strings include
-Unicode and embedded NUL. Synchronous method results that are undefined are
-returned as null for compatibility. Property reads and Promise completions
-preserve undefined. BigInt and symbols are outside the value transport.
+Object-layer calls support finite numbers, `NaN`, `Infinity`, `-Infinity`, `-0`,
+`BigInt`, strings (including Unicode and embedded NUL), booleans, `null`,
+`undefined`, binary views (`ArrayBuffer`/`TypedArray`/`DataView`), `Date`,
+`RegExp`, live references, callbacks, plain arrays, and plain records. Symbols
+remain outside the value transport. M2A's typed `invoke(id, args)` continues to
+enforce its declared scalar subset (`void` returns `null`).
+
+ArkTS exceptions (`ARKTS_EXCEPTION`) and rejected Promises (`ARKTS_REJECTION`)
+preserve structured `arktsName`, `arktsCode` (e.g. HarmonyOS `BusinessError.code`),
+and `arktsStack` properties on `BridgeError` when available.
 
 | Error code | Meaning |
 | --- | --- |
@@ -353,19 +356,19 @@ preserve undefined. BigInt and symbols are outside the value transport.
 | `LIVE_HEAP_QUERY_FAILED` | The runtime rejected the query or returned an invalid match |
 | `OBJECT_HANDLE_INVALID` | A live object handle has been released or belongs to another session |
 
-The initial transport allows 32 sessions, 128 outstanding requests, 256
-registered method descriptors, 16 parameters per method and 64 KiB JSON
-requests/responses. The JS facade polls every 5 ms and defaults to a 5-second
-timeout. The bridge retains up to 4096 live object handles across sessions.
-`callback()` uses an event poll while callbacks are registered. The bridge
-allows up to 256 registered callbacks and 128 pending callback invocations.
-`capabilities()` reports the runtime's live heap availability and the number
-of retained handles.
+The transport allows 64 sessions, 256 outstanding requests, 1024 registered
+method descriptors, 4096 registered heap types, 32 parameters per call, and
+4 MiB JSON requests/responses. The JS facade uses a single adaptive poller
+(1–4 ms) per connection and defaults to a 5-second timeout. The bridge retains
+up to 16384 live object handles across sessions and 512 registered callbacks.
+`capabilities()` reports runtime feature availability and live resource counts.
 
-The native C ABI is experimental: `open() -> uint32`,
+The native C ABI is experimental: `ready() -> uint32`, `open() -> uint32`,
 `submit(session, utf8_json) -> uint32`,
 `read(session, ticket, buffer, capacity) -> int32`,
-`release(session, ticket) -> uint32`, and `close(session) -> uint32`.
+`release(session, ticket) -> uint32`,
+`release_object(session, object_id) -> uint32`,
+`pending_callbacks(session) -> uint32`, and `close(session) -> uint32`.
 Zero from `open` or `submit` means rejection. A read returns zero while pending,
 negative for an invalid ticket, or the required byte count including NUL; it
 copies only when the buffer is large enough. Reading does not consume a ticket.

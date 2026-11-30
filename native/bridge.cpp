@@ -17,15 +17,21 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t kMaxBytes = 65536;
-constexpr size_t kMaxRequests = 128;
-constexpr size_t kMaxSessions = 32;
-constexpr size_t kMaxMethods = 256;
-constexpr size_t kMaxHeapTypes = 64;
-constexpr uint32_t kMaxLiveObjects = 4096;
-constexpr size_t kMaxCallbacks = 256;
+constexpr size_t kMaxBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxRequests = 256;
+constexpr size_t kMaxSessions = 64;
+constexpr size_t kMaxMethods = 1024;
+constexpr size_t kMaxHeapTypes = 4096;
+constexpr uint32_t kMaxLiveObjects = 16384;
+constexpr size_t kMaxCallbacks = 512;
 
-struct Error { std::string code; std::string message; };
+struct Error {
+  std::string code;
+  std::string message;
+  std::string arktsName{};
+  std::string arktsCode{};
+  std::string arktsStack{};
+};
 struct Method {
   std::string id, root, name, kind, result;
   std::vector<std::string> parameters;
@@ -98,6 +104,9 @@ struct State {
   std::map<std::pair<uint32_t, uint32_t>, CallbackRegistration> callbacks;
   uint32_t nextCallbackCall = 1;
   std::map<uint32_t, CallbackCall> callbackCalls;
+  // Protected by state.mutex so Gadget can check/queue without touching NAPI.
+  std::map<uint32_t, uint32_t> pendingCallbackCounts;
+  std::vector<std::pair<uint32_t, uint32_t>> pendingObjectReaps;
 };
 State state;
 
@@ -197,6 +206,269 @@ std::string ExceptionMessage(napi_env env) {
   Check(napi_coerce_to_string(env, exception, &text));
   return Text(env, text);
 }
+std::string SafeBoundedString(napi_env env, napi_value value, size_t maxBytes) {
+  napi_valuetype type;
+  if (napi_typeof(env, value, &type) != napi_ok || type != napi_string) return {};
+  size_t size = 0;
+  if (napi_get_value_string_utf8(env, value, nullptr, 0, &size) != napi_ok) {
+    ClearException(env);
+    return {};
+  }
+  if (size == 0) return {};
+  const size_t copy = std::min(size, maxBytes);
+  std::string out(copy + 1, '\0');
+  size_t written = 0;
+  if (napi_get_value_string_utf8(env, value, out.data(), out.size(), &written) != napi_ok) {
+    ClearException(env);
+    return {};
+  }
+  out.resize(written);
+  return out;
+}
+std::string SafeExceptionProp(napi_env env, napi_value obj, const char *key, size_t maxBytes, bool allowNumber) {
+  napi_value prop;
+  if (napi_get_named_property(env, obj, key, &prop) != napi_ok) {
+    ClearException(env);
+    return {};
+  }
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+    ClearException(env);
+    return {};
+  }
+  napi_valuetype type;
+  if (napi_typeof(env, prop, &type) != napi_ok) {
+    ClearException(env);
+    return {};
+  }
+  if (type == napi_string) return SafeBoundedString(env, prop, maxBytes);
+  if (allowNumber && type == napi_number) {
+    double number = 0;
+    if (napi_get_value_double(env, prop, &number) == napi_ok && std::isfinite(number)) {
+      if (std::floor(number) == number && number >= -9007199254740991.0 && number <= 9007199254740991.0)
+        return std::to_string(static_cast<int64_t>(number));
+      return std::to_string(number);
+    }
+  }
+  return {};
+}
+Error CaptureArkException(napi_env env, napi_value exception, const char *bridgeCode, const char *fallbackMessage) {
+  Error error{bridgeCode, fallbackMessage, {}, {}, {}};
+  napi_value text;
+  if (napi_coerce_to_string(env, exception, &text) == napi_ok) {
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+      ClearException(env);
+    } else {
+      const auto coerced = SafeBoundedString(env, text, 16384);
+      if (!coerced.empty()) error.message = coerced;
+    }
+  } else {
+    ClearException(env);
+  }
+  napi_valuetype type = napi_undefined;
+  if (napi_typeof(env, exception, &type) == napi_ok && type == napi_object) {
+    error.arktsName = SafeExceptionProp(env, exception, "name", 256, false);
+    error.arktsCode = SafeExceptionProp(env, exception, "code", 256, true);
+    error.arktsStack = SafeExceptionProp(env, exception, "stack", 8192, false);
+  } else {
+    ClearException(env);
+  }
+  return error;
+}
+std::string EncodeBase64(const uint8_t *data, size_t size) {
+  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((size + 2) / 3) * 4);
+  for (size_t i = 0; i < size; i += 3) {
+    const uint32_t a = data[i];
+    const uint32_t b = (i + 1 < size) ? data[i + 1] : 0;
+    const uint32_t c = (i + 2 < size) ? data[i + 2] : 0;
+    const uint32_t triple = (a << 16) | (b << 8) | c;
+    out.push_back(kAlphabet[(triple >> 18) & 63]);
+    out.push_back(kAlphabet[(triple >> 12) & 63]);
+    out.push_back((i + 1 < size) ? kAlphabet[(triple >> 6) & 63] : '=');
+    out.push_back((i + 2 < size) ? kAlphabet[triple & 63] : '=');
+  }
+  return out;
+}
+std::vector<uint8_t> DecodeBase64(const std::string &input) {
+  if (input.size() % 4 != 0) throw Error{"ARGUMENT_MISMATCH", "Invalid Base64 length"};
+  auto decodeChar = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+  };
+  std::vector<uint8_t> out;
+  out.reserve((input.size() / 4) * 3);
+  for (size_t i = 0; i < input.size(); i += 4) {
+    const int a = decodeChar(static_cast<unsigned char>(input[i]));
+    const int b = decodeChar(static_cast<unsigned char>(input[i + 1]));
+    const bool pad2 = input[i + 2] == '=';
+    const bool pad3 = input[i + 3] == '=';
+    if (a < 0 || b < 0 || (pad2 && !pad3) || ((pad2 || pad3) && i + 4 != input.size()))
+      throw Error{"ARGUMENT_MISMATCH", "Invalid Base64 payload"};
+    const int c = pad2 ? 0 : decodeChar(static_cast<unsigned char>(input[i + 2]));
+    const int d = pad3 ? 0 : decodeChar(static_cast<unsigned char>(input[i + 3]));
+    if (c < 0 || d < 0) throw Error{"ARGUMENT_MISMATCH", "Invalid Base64 payload"};
+    const uint32_t triple = (uint32_t(a) << 18) | (uint32_t(b) << 12) | (uint32_t(c) << 6) | uint32_t(d);
+    out.push_back(static_cast<uint8_t>((triple >> 16) & 0xff));
+    if (!pad2) out.push_back(static_cast<uint8_t>((triple >> 8) & 0xff));
+    if (!pad3) out.push_back(static_cast<uint8_t>(triple & 0xff));
+  }
+  return out;
+}
+size_t TypedArrayElementSize(napi_typedarray_type type) {
+  switch (type) {
+    case napi_int8_array:
+    case napi_uint8_array:
+    case napi_uint8_clamped_array: return 1;
+    case napi_int16_array:
+    case napi_uint16_array: return 2;
+    case napi_int32_array:
+    case napi_uint32_array:
+    case napi_float32_array: return 4;
+    case napi_float64_array:
+    case napi_bigint64_array:
+    case napi_biguint64_array: return 8;
+  }
+  return 1;
+}
+const char *TypedArrayViewName(napi_typedarray_type type) {
+  switch (type) {
+    case napi_int8_array: return "Int8Array";
+    case napi_uint8_array: return "Uint8Array";
+    case napi_uint8_clamped_array: return "Uint8ClampedArray";
+    case napi_int16_array: return "Int16Array";
+    case napi_uint16_array: return "Uint16Array";
+    case napi_int32_array: return "Int32Array";
+    case napi_uint32_array: return "Uint32Array";
+    case napi_float32_array: return "Float32Array";
+    case napi_float64_array: return "Float64Array";
+    case napi_bigint64_array: return "BigInt64Array";
+    case napi_biguint64_array: return "BigUint64Array";
+  }
+  return "TypedArray";
+}
+bool ParseTypedArrayView(const std::string &view, napi_typedarray_type &type) {
+  if (view == "Int8Array") { type = napi_int8_array; return true; }
+  if (view == "Uint8Array") { type = napi_uint8_array; return true; }
+  if (view == "Uint8ClampedArray") { type = napi_uint8_clamped_array; return true; }
+  if (view == "Int16Array") { type = napi_int16_array; return true; }
+  if (view == "Uint16Array") { type = napi_uint16_array; return true; }
+  if (view == "Int32Array") { type = napi_int32_array; return true; }
+  if (view == "Uint32Array") { type = napi_uint32_array; return true; }
+  if (view == "Float32Array") { type = napi_float32_array; return true; }
+  if (view == "Float64Array") { type = napi_float64_array; return true; }
+  if (view == "BigInt64Array") { type = napi_bigint64_array; return true; }
+  if (view == "BigUint64Array") { type = napi_biguint64_array; return true; }
+  return false;
+}
+bool SafeBytesInfo(napi_env env, napi_value value, uint8_t *&data, size_t &byteLength, std::string &viewName) {
+  bool isAb = false;
+  if (napi_is_arraybuffer(env, value, &isAb) == napi_ok && isAb) {
+    void *raw = nullptr;
+    if (napi_get_arraybuffer_info(env, value, &raw, &byteLength) == napi_ok) {
+      data = static_cast<uint8_t *>(raw);
+      viewName = "ArrayBuffer";
+      return true;
+    }
+    ClearException(env);
+    return false;
+  }
+  bool isTa = false;
+  if (napi_is_typedarray(env, value, &isTa) == napi_ok && isTa) {
+    napi_typedarray_type taType = napi_uint8_array;
+    size_t length = 0, byteOffset = 0;
+    void *raw = nullptr;
+    napi_value ab = nullptr;
+    if (napi_get_typedarray_info(env, value, &taType, &length, &raw, &ab, &byteOffset) == napi_ok) {
+      data = static_cast<uint8_t *>(raw);
+      byteLength = length * TypedArrayElementSize(taType);
+      viewName = TypedArrayViewName(taType);
+      return true;
+    }
+    ClearException(env);
+    return false;
+  }
+  bool isDv = false;
+  if (napi_is_dataview(env, value, &isDv) == napi_ok && isDv) {
+    size_t byteOffset = 0;
+    void *raw = nullptr;
+    napi_value ab = nullptr;
+    if (napi_get_dataview_info(env, value, &byteLength, &raw, &ab, &byteOffset) == napi_ok) {
+      data = static_cast<uint8_t *>(raw);
+      viewName = "DataView";
+      return true;
+    }
+    ClearException(env);
+    return false;
+  }
+  ClearException(env);
+  return false;
+}
+napi_value SafeOwnDataProperty(napi_env env, napi_value target, const char *propName) {
+  napi_value global, objectCtor, getDesc, key, desc;
+  if (napi_get_global(env, &global) != napi_ok) { ClearException(env); return nullptr; }
+  if (napi_get_named_property(env, global, "Object", &objectCtor) != napi_ok) { ClearException(env); return nullptr; }
+  if (napi_get_named_property(env, objectCtor, "getOwnPropertyDescriptor", &getDesc) != napi_ok) { ClearException(env); return nullptr; }
+  if (napi_create_string_utf8(env, propName, NAPI_AUTO_LENGTH, &key) != napi_ok) { ClearException(env); return nullptr; }
+  napi_value args[] = {target, key};
+  if (napi_call_function(env, objectCtor, getDesc, 2, args, &desc) != napi_ok) { ClearException(env); return nullptr; }
+  napi_valuetype descType;
+  if (napi_typeof(env, desc, &descType) != napi_ok || descType != napi_object) { ClearException(env); return nullptr; }
+  napi_value valueKey;
+  if (napi_create_string_utf8(env, "value", NAPI_AUTO_LENGTH, &valueKey) != napi_ok) { ClearException(env); return nullptr; }
+  bool hasValue = false;
+  if (napi_has_own_property(env, desc, valueKey, &hasValue) != napi_ok || !hasValue) { ClearException(env); return nullptr; }
+  napi_value val;
+  if (napi_get_named_property(env, desc, "value", &val) != napi_ok) { ClearException(env); return nullptr; }
+  return val;
+}
+std::string SafeClassName(napi_env env, napi_value value, napi_valuetype type) {
+  if (type == napi_function) {
+    napi_value nameVal = SafeOwnDataProperty(env, value, "name");
+    if (nameVal != nullptr) {
+      const auto name = SafeBoundedString(env, nameVal, 256);
+      if (!name.empty()) return name;
+    }
+    return "Function";
+  }
+  if (type == napi_object) {
+    uint8_t *raw = nullptr;
+    size_t byteLen = 0;
+    std::string viewName;
+    if (SafeBytesInfo(env, value, raw, byteLen, viewName)) return viewName;
+    bool isArr = false;
+    if (napi_is_array(env, value, &isArr) == napi_ok && isArr) return "Array";
+    bool isPromise = false;
+    if (napi_is_promise(env, value, &isPromise) == napi_ok && isPromise) return "Promise";
+    bool isDate = false;
+    if (napi_is_date(env, value, &isDate) == napi_ok && isDate) return "Date";
+    napi_value proto;
+    if (napi_get_prototype(env, value, &proto) == napi_ok) {
+      napi_valuetype protoType;
+      if (napi_typeof(env, proto, &protoType) == napi_ok && protoType == napi_object) {
+        napi_value ctor = SafeOwnDataProperty(env, proto, "constructor");
+        if (ctor != nullptr) {
+          napi_valuetype ctorType;
+          if (napi_typeof(env, ctor, &ctorType) == napi_ok && ctorType == napi_function) {
+            napi_value nameVal = SafeOwnDataProperty(env, ctor, "name");
+            if (nameVal != nullptr) {
+              const auto name = SafeBoundedString(env, nameVal, 256);
+              if (!name.empty()) return name;
+            }
+          }
+        }
+      }
+    }
+    ClearException(env);
+  }
+  return "Object";
+}
 napi_valuetype TypeOf(napi_env env, napi_value value) {
   napi_valuetype type;
   Check(napi_typeof(env, value, &type));
@@ -217,12 +489,13 @@ bool IsScalar(napi_env env, napi_value value) {
       Matches(env, value, "boolean") || Matches(env, value, "null");
 }
 template <typename Visit>
-bool WalkPropertyDescriptors(napi_env env, napi_value owner, bool ownOnly, Visit visit) {
+bool WalkPropertyDescriptors(napi_env env, napi_value owner, bool ownOnly, Visit visit, uint32_t maxDepth = 16) {
   napi_value global; Check(napi_get_global(env, &global));
   napi_value objectCtor = Get(env, global, "Object"), functionCtor = Get(env, global, "Function");
   napi_value objectProto = Get(env, objectCtor, "prototype"), functionProto = Get(env, functionCtor, "prototype");
   napi_value getDescriptor = Get(env, objectCtor, "getOwnPropertyDescriptor");
-  for (uint32_t depth = 0; depth < 8; depth++) {
+  const uint32_t limitDepth = std::min<uint32_t>(std::max<uint32_t>(maxDepth, 1), 32);
+  for (uint32_t depth = 0; depth < limitDepth; depth++) {
     const auto type = TypeOf(env, owner);
     if (type != napi_object && type != napi_function) return false;
     bool stop; Check(napi_strict_equals(env, owner, objectProto, &stop)); if (stop) return false;
@@ -231,7 +504,7 @@ bool WalkPropertyDescriptors(napi_env env, napi_value owner, bool ownOnly, Visit
     Check(napi_get_all_property_names(env, owner, napi_key_own_only, napi_key_skip_symbols,
         napi_key_numbers_to_strings, &names));
     const uint32_t count = ArraySize(env, names);
-    if (count > 1024) throw Error{"SIZE_LIMIT", "Too many properties on one object"};
+    if (count > 4096) throw Error{"SIZE_LIMIT", "Too many properties on one object"};
     for (uint32_t i = 0; i < count; i++) {
       napi_value key = Element(env, names, i);
       auto describe = [&] {
@@ -262,23 +535,51 @@ const char *PropertyValueType(napi_env env, napi_value value, napi_valuetype typ
     case napi_symbol: return "symbol";
     case napi_bigint: return "bigint";
     case napi_object: {
-      bool array;
+      uint8_t *raw = nullptr;
+      size_t byteLen = 0;
+      std::string viewName;
+      if (SafeBytesInfo(env, value, raw, byteLen, viewName)) return "bytes";
+      bool array = false;
       Check(napi_is_array(env, value, &array));
-      return array ? "array" : "object";
+      if (array) return "array";
+      bool promise = false;
+      Check(napi_is_promise(env, value, &promise));
+      if (promise) return "promise";
+      bool date = false;
+      Check(napi_is_date(env, value, &date));
+      return date ? "date" : "object";
     }
     default: return "other";
   }
 }
-napi_value InspectLiveObject(napi_env env, napi_value receiver) {
-  constexpr uint32_t maxMembers = 64;
-  constexpr size_t maxStringBytes = 256;
-  // Allow room for worst-case JSON escaping and the member metadata.
-  size_t textBudget = 8192;
+uint32_t OptionalUint32(napi_env env, napi_value obj, const char *key, uint32_t fallback, uint32_t maxVal) {
+  napi_value val = Get(env, obj, key);
+  if (TypeOf(env, val) == napi_undefined) return fallback;
+  uint32_t out = 0;
+  Check(napi_get_value_uint32(env, val, &out));
+  if (out > maxVal) throw Error{"ARGUMENT_MISMATCH", std::string("Option ") + key + " exceeds limit"};
+  return out;
+}
+bool OptionalBool(napi_env env, napi_value obj, const char *key, bool fallback) {
+  napi_value val = Get(env, obj, key);
+  if (TypeOf(env, val) == napi_undefined) return fallback;
+  bool out = false;
+  Check(napi_get_value_bool(env, val, &out));
+  return out;
+}
+napi_value InspectLiveObject(napi_env env, napi_value receiver, napi_value input) {
+  const bool ownOnly = OptionalBool(env, input, "ownOnly", false);
+  const uint32_t offset = OptionalUint32(env, input, "offset", 0, 16384);
+  const uint32_t maxMembers = OptionalUint32(env, input, "limit", 256, 2048);
+  const size_t maxStringBytes = OptionalUint32(env, input, "maxStringBytes", 256, 65536);
+  const uint32_t maxDepth = OptionalUint32(env, input, "maxDepth", 16, 32);
+  size_t textBudget = 262144;
   napi_value members; Check(napi_create_array(env, &members));
-  uint32_t index = 0;
-  const bool truncated = WalkPropertyDescriptors(env, receiver, false,
+  uint32_t seen = 0, index = 0;
+  const bool truncated = WalkPropertyDescriptors(env, receiver, ownOnly,
       [&](const std::string &name, uint32_t depth, const auto &describe) {
     if (depth != 0 && name == "constructor") return true;
+    if (seen++ < offset) return true;
     if (index == maxMembers || name.size() > textBudget) return false;
     const napi_value descriptor = describe();
     if (TypeOf(env, descriptor) == napi_undefined) return true;
@@ -307,6 +608,17 @@ napi_value InspectLiveObject(napi_env env, napi_value receiver) {
           } else {
             SetBool(env, member, "valueOmitted", true);
           }
+        } else if (type == napi_bigint) {
+          napi_value text;
+          if (napi_coerce_to_string(env, value, &text) == napi_ok) {
+            const auto str = SafeBoundedString(env, text, maxStringBytes);
+            if (!str.empty() && str.size() <= textBudget) {
+              SetText(env, member, "value", str + "n");
+              textBudget -= str.size();
+            }
+          } else {
+            ClearException(env);
+          }
         } else if (type == napi_null || type == napi_boolean ||
             (type == napi_number && Matches(env, value, "number"))) {
           Set(env, member, "value", value);
@@ -315,15 +627,144 @@ napi_value InspectLiveObject(napi_env env, napi_value receiver) {
     }
     Check(napi_set_element(env, members, index++, member));
     return true;
-  });
+  }, maxDepth);
   napi_value result = Object(env);
+  SetText(env, result, "className", SafeClassName(env, receiver, TypeOf(env, receiver)));
   Set(env, result, "members", members);
   SetBool(env, result, "truncated", truncated);
   return result;
 }
+napi_value DumpValue(napi_env env, napi_value value, uint32_t maxDepth, uint32_t maxKeys, uint32_t maxItems,
+    size_t maxStringBytes, size_t &textBudget, std::vector<napi_value> &visiting, uint32_t depth) {
+  const auto type = TypeOf(env, value);
+  if (type == napi_null || type == napi_boolean) return value;
+  if (type == napi_undefined) return String(env, "[undefined]");
+  if (type == napi_number) {
+    double d = 0;
+    Check(napi_get_value_double(env, value, &d));
+    if (std::isnan(d)) return String(env, "[NaN]");
+    if (std::isinf(d)) return String(env, d < 0 ? "[-Infinity]" : "[Infinity]");
+    if (d == 0 && std::signbit(d)) return String(env, "[-0]");
+    return value;
+  }
+  if (type == napi_string) {
+    size_t bytes = 0;
+    Check(napi_get_value_string_utf8(env, value, nullptr, 0, &bytes));
+    if (bytes <= maxStringBytes && bytes <= textBudget) {
+      textBudget -= bytes;
+      return value;
+    }
+    const size_t keep = std::min<size_t>(std::min(maxStringBytes, textBudget), 256);
+    const auto prefix = SafeBoundedString(env, value, keep);
+    textBudget -= std::min(textBudget, prefix.size());
+    return String(env, prefix + "...[truncated:" + std::to_string(bytes) + "]");
+  }
+  if (type == napi_bigint) {
+    napi_value text;
+    if (napi_coerce_to_string(env, value, &text) == napi_ok) {
+      const auto str = SafeBoundedString(env, text, maxStringBytes);
+      return String(env, str + "n");
+    }
+    ClearException(env);
+    return String(env, "[BigInt]");
+  }
+  if (type == napi_symbol) return String(env, "[Symbol]");
+  if (type == napi_function) return String(env, "[Function:" + SafeClassName(env, value, type) + "]");
+  if (type != napi_object) return String(env, "[Other]");
+
+  for (napi_value seen : visiting) {
+    bool eq = false;
+    if (napi_strict_equals(env, seen, value, &eq) == napi_ok && eq) return String(env, "[Circular]");
+  }
+  uint8_t *raw = nullptr;
+  size_t byteLen = 0;
+  std::string viewName;
+  if (SafeBytesInfo(env, value, raw, byteLen, viewName)) {
+    napi_value info = Object(env);
+    SetText(env, info, "$type", viewName);
+    SetNumber(env, info, "byteLength", static_cast<uint32_t>(std::min<size_t>(byteLen, 0xffffffffu)));
+    const size_t preview = std::min<size_t>(byteLen, 32);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(preview * 2);
+    for (size_t i = 0; i < preview; i++) {
+      hex.push_back(kHex[raw[i] >> 4]);
+      hex.push_back(kHex[raw[i] & 15]);
+    }
+    SetText(env, info, "previewHex", hex);
+    return info;
+  }
+  bool isDate = false;
+  if (napi_is_date(env, value, &isDate) == napi_ok && isDate) {
+    double ms = 0;
+    if (napi_get_date_value(env, value, &ms) == napi_ok && std::isfinite(ms)) {
+      napi_value out = Object(env), num;
+      SetText(env, out, "$type", "Date");
+      Check(napi_create_double(env, ms, &num));
+      Set(env, out, "ms", num);
+      return out;
+    }
+    return String(env, "[Invalid Date]");
+  }
+  bool isPromise = false;
+  if (napi_is_promise(env, value, &isPromise) == napi_ok && isPromise) return String(env, "[Promise]");
+  bool isArray = false;
+  Check(napi_is_array(env, value, &isArray));
+  if (depth >= maxDepth) {
+    if (isArray) return String(env, "[Array(" + std::to_string(ArraySize(env, value)) + ")]");
+    return String(env, "[" + SafeClassName(env, value, type) + "]");
+  }
+  visiting.push_back(value);
+  struct PopGuard {
+    std::vector<napi_value> &v;
+    ~PopGuard() { v.pop_back(); }
+  } guard{visiting};
+  if (isArray) {
+    const uint32_t len = ArraySize(env, value);
+    const uint32_t count = std::min(len, maxItems);
+    napi_value out;
+    Check(napi_create_array_with_length(env, count, &out));
+    for (uint32_t i = 0; i < count; i++) {
+      napi_value elem;
+      Check(napi_get_element(env, value, i, &elem));
+      Check(napi_set_element(env, out, i,
+          DumpValue(env, elem, maxDepth, maxKeys, maxItems, maxStringBytes, textBudget, visiting, depth + 1)));
+    }
+    return out;
+  }
+  napi_value out = Object(env);
+  uint32_t count = 0;
+  WalkPropertyDescriptors(env, value, true, [&](const std::string &name, uint32_t, const auto &describe) {
+    if (count >= maxKeys || name.size() > textBudget) return false;
+    const napi_value descriptor = describe();
+    if (TypeOf(env, descriptor) == napi_undefined) return true;
+    textBudget -= name.size();
+    const napi_value propVal = DescriptorValue(env, descriptor);
+    napi_value encoded = nullptr;
+    if (propVal == nullptr) {
+      const bool g = TypeOf(env, Get(env, descriptor, "get")) == napi_function;
+      const bool s = TypeOf(env, Get(env, descriptor, "set")) == napi_function;
+      encoded = String(env, std::string("[Accessor:") + (g ? "get" : "") + (g && s ? "/" : "") + (s ? "set" : "") + "]");
+    } else {
+      encoded = DumpValue(env, propVal, maxDepth, maxKeys, maxItems, maxStringBytes, textBudget, visiting, depth + 1);
+    }
+    napi_property_descriptor prop {};
+    prop.name = String(env, name);
+    prop.value = encoded;
+    prop.attributes = static_cast<napi_property_attributes>(napi_writable | napi_enumerable | napi_configurable);
+    Check(napi_define_properties(env, out, 1, &prop));
+    count++;
+    return true;
+  }, 1);
+  return out;
+}
 void CheckCall(napi_env env, napi_status status) {
   bool pending; Check(napi_is_exception_pending(env, &pending));
-  if (pending) throw Error{"ARKTS_EXCEPTION", ExceptionMessage(env)};
+  if (pending) {
+    napi_value exception;
+    Check(napi_get_and_clear_last_exception(env, &exception));
+    throw CaptureArkException(env, exception, "ARKTS_EXCEPTION", "ArkTS threw an exception");
+  }
   Check(status);
 }
 napi_value ResolveObject(napi_env env, napi_value token, uint32_t session) {
@@ -358,6 +799,28 @@ uint32_t RetainObject(napi_env env, napi_value value, Request &request) {
   }
   return id;
 }
+napi_value EncodeReference(napi_env env, napi_value value, Request &request) {
+  const auto type = TypeOf(env, value);
+  napi_value result = Object(env);
+  bool array = false, promise = false, bytes = false;
+  uint8_t *raw = nullptr;
+  size_t byteLen = 0;
+  std::string viewName;
+  if (type == napi_object) {
+    bytes = SafeBytesInfo(env, value, raw, byteLen, viewName);
+    if (!bytes) {
+      Check(napi_is_array(env, value, &array));
+      if (!array) Check(napi_is_promise(env, value, &promise));
+    }
+  }
+  SetText(env, result, "$arkts", "reference");
+  SetText(env, result, "kind",
+      type == napi_function ? "function" : bytes ? "bytes" : array ? "array" : promise ? "promise" : "object");
+  SetText(env, result, "className", bytes ? viewName : SafeClassName(env, value, type));
+  if (bytes) SetNumber(env, result, "byteLength", static_cast<uint32_t>(std::min<size_t>(byteLen, 0xffffffffu)));
+  SetNumber(env, result, "id", RetainObject(env, value, request));
+  return result;
+}
 napi_value EncodeValue(napi_env env, napi_value value, Request &request, bool voidAsNull = false) {
   if (IsScalar(env, value)) return value;
   const auto type = TypeOf(env, value);
@@ -369,21 +832,29 @@ napi_value EncodeValue(napi_env env, napi_value value, Request &request, bool vo
     SetText(env, result, "$arkts", "undefined");
     return result;
   }
+  if (type == napi_number) {
+    double d = 0;
+    Check(napi_get_value_double(env, value, &d));
+    SetText(env, result, "$arkts", "number");
+    if (std::isnan(d)) SetText(env, result, "value", "NaN");
+    else if (std::isinf(d)) SetText(env, result, "value", d < 0 ? "-Infinity" : "Infinity");
+    else SetText(env, result, "value", "-0");
+    return result;
+  }
+  if (type == napi_bigint) {
+    napi_value text;
+    Check(napi_coerce_to_string(env, value, &text));
+    SetText(env, result, "$arkts", "bigint");
+    SetText(env, result, "value", Text(env, text));
+    return result;
+  }
   if (type != napi_object && type != napi_function)
     throw Error{"UNSUPPORTED_RETURN_TYPE", "Unsupported ArkTS value for the bridge"};
-  bool array = false, promise = false;
-  if (type == napi_object) {
-    Check(napi_is_array(env, value, &array));
-    if (!array) Check(napi_is_promise(env, value, &promise));
-  }
-  SetText(env, result, "$arkts", "reference");
-  SetText(env, result, "kind", type == napi_function ? "function" : array ? "array" : promise ? "promise" : "object");
-  SetNumber(env, result, "id", RetainObject(env, value, request));
-  return result;
+  return EncodeReference(env, value, request);
 }
 napi_value DecodeValue(napi_env env, napi_value value, uint32_t session, uint32_t depth = 0) {
   if (IsScalar(env, value)) return value;
-  if (depth == 16 || TypeOf(env, value) != napi_object)
+  if (depth == 32 || TypeOf(env, value) != napi_object)
     throw Error{"ARGUMENT_MISMATCH", "Unsupported bridge argument or nesting depth"};
   const std::string kind = Text(env, Get(env, value, "$arkts"));
   if (kind == "reference") return ResolveObject(env, Get(env, value, "id"), session);
@@ -391,11 +862,72 @@ napi_value DecodeValue(napi_env env, napi_value value, uint32_t session, uint32_
   if (kind == "undefined") {
     napi_value result; Check(napi_get_undefined(env, &result)); return result;
   }
+  if (kind == "number") {
+    const std::string special = Text(env, Get(env, value, "value"));
+    double d = 0;
+    if (special == "NaN") d = std::numeric_limits<double>::quiet_NaN();
+    else if (special == "Infinity") d = std::numeric_limits<double>::infinity();
+    else if (special == "-Infinity") d = -std::numeric_limits<double>::infinity();
+    else if (special == "-0") d = -0.0;
+    else throw Error{"ARGUMENT_MISMATCH", "Invalid special number encoding"};
+    napi_value result; Check(napi_create_double(env, d, &result)); return result;
+  }
+  if (kind == "bigint") {
+    const std::string digits = Text(env, Get(env, value, "value"));
+    if (digits.empty() || digits.size() > 4096) throw Error{"ARGUMENT_MISMATCH", "Invalid BigInt value"};
+    size_t start = (digits[0] == '-') ? 1 : 0;
+    if (start == digits.size() || digits.find_first_not_of("0123456789", start) != std::string::npos)
+      throw Error{"ARGUMENT_MISMATCH", "Invalid BigInt digits"};
+    napi_value global, bigIntCtor, arg = String(env, digits), result;
+    Check(napi_get_global(env, &global));
+    bigIntCtor = Get(env, global, "BigInt");
+    CheckCall(env, napi_call_function(env, global, bigIntCtor, 1, &arg, &result));
+    return result;
+  }
+  if (kind == "bytes") {
+    const std::string b64 = Text(env, Get(env, value, "base64"));
+    const std::string view = Text(env, Get(env, value, "view"));
+    const auto bytes = DecodeBase64(b64);
+    void *raw = nullptr;
+    napi_value ab = nullptr;
+    Check(napi_create_arraybuffer(env, bytes.size(), &raw, &ab));
+    if (!bytes.empty() && raw != nullptr) std::memcpy(raw, bytes.data(), bytes.size());
+    if (view == "ArrayBuffer") return ab;
+    if (view == "DataView") {
+      napi_value dv;
+      Check(napi_create_dataview(env, bytes.size(), ab, 0, &dv));
+      return dv;
+    }
+    napi_typedarray_type taType = napi_uint8_array;
+    if (!ParseTypedArrayView(view, taType)) throw Error{"ARGUMENT_MISMATCH", "Unknown TypedArray view: " + view};
+    const size_t elemSize = TypedArrayElementSize(taType);
+    if (bytes.size() % elemSize != 0) throw Error{"ARGUMENT_MISMATCH", "Byte length is misaligned for " + view};
+    napi_value ta;
+    Check(napi_create_typedarray(env, taType, bytes.size() / elemSize, ab, 0, &ta));
+    return ta;
+  }
+  if (kind == "date") {
+    napi_value msVal = Get(env, value, "ms");
+    double ms = std::numeric_limits<double>::quiet_NaN();
+    if (TypeOf(env, msVal) == napi_number) Check(napi_get_value_double(env, msVal, &ms));
+    napi_value result;
+    Check(napi_create_date(env, ms, &result));
+    return result;
+  }
+  if (kind == "regexp") {
+    napi_value global, regexCtor, result;
+    Check(napi_get_global(env, &global));
+    regexCtor = Get(env, global, "RegExp");
+    napi_value args[2] = {String(env, Text(env, Get(env, value, "source"))),
+                          String(env, Text(env, Get(env, value, "flags")))};
+    CheckCall(env, napi_new_instance(env, regexCtor, 2, args, &result));
+    return result;
+  }
   if (kind != "array" && kind != "record")
     throw Error{"ARGUMENT_MISMATCH", "Unknown bridge value kind"};
   napi_value items = Get(env, value, "items"), result;
   const uint32_t count = ArraySize(env, items);
-  if (count > 1024) throw Error{"SIZE_LIMIT", "Argument has too many properties or elements"};
+  if (count > 8192) throw Error{"SIZE_LIMIT", "Argument has too many properties or elements"};
   if (kind == "array") {
     Check(napi_create_array_with_length(env, count, &result));
     for (uint32_t i = 0; i < count; i++)
@@ -417,7 +949,7 @@ napi_value DecodeValue(napi_env env, napi_value value, uint32_t session, uint32_
 }
 std::vector<napi_value> CallArguments(napi_env env, napi_value arguments, uint32_t session) {
   const uint32_t count = ArraySize(env, arguments);
-  if (count > 16) throw Error{"ARGUMENT_MISMATCH", "At most 16 arguments are supported"};
+  if (count > 32) throw Error{"ARGUMENT_MISMATCH", "At most 32 arguments are supported"};
   std::vector<napi_value> values;
   values.reserve(count);
   for (uint32_t i = 0; i < count; i++)
@@ -444,15 +976,7 @@ napi_value PromiseSettled(napi_env env, napi_callback_info info) {
   if (!request) return nullptr;
   FinishRequest(env, *request, [&] {
     if constexpr (Rejected) {
-      std::string reason = "ArkTS Promise rejected";
-      try {
-        napi_value text;
-        Check(napi_coerce_to_string(env, value, &text));
-        reason = Text(env, text);
-      } catch (const Error &) {
-        ClearException(env);
-      }
-      throw Error{"ARKTS_REJECTION", reason};
+      throw CaptureArkException(env, value, "ARKTS_REJECTION", "ArkTS Promise rejected");
     }
     return EncodeValue(env, value, *request);
   });
@@ -487,7 +1011,7 @@ napi_value InvokeValue(napi_env env, napi_value receiver, napi_value function, n
     bool promise; Check(napi_is_promise(env, result, &promise));
     if (promise) return WaitPromise(env, result, request);
   }
-  return EncodeValue(env, result, request, true);
+  return EncodeValue(env, result, request, false);
 }
 napi_value MethodInfo(napi_env env, const Method &method) {
   napi_value info = Object(env), parameters;
@@ -537,26 +1061,38 @@ const HeapType &ResolveHeapType(napi_env env, napi_value selector) {
   if (selected == nullptr) throw Error{"HEAP_TYPE_NOT_FOUND", "No registered class matches the selector"};
   return *selected;
 }
-napi_value ChooseLiveObjects(napi_env env, napi_value selector, Request &request) {
+napi_value ChooseLiveObjects(napi_env env, napi_value input, Request &request) {
   napi_value tools, query;
   const bool hasStock = HasStockHeapQuery();
   if (!hasStock && !GetLiveHeapQuery(env, tools, query))
     throw Error{"LIVE_HEAP_CHOOSE_UNSUPPORTED", "The Ark VM has no enabled live heap query"};
 
-  const auto &selected = ResolveHeapType(env, selector);
-  const uint32_t available = kMaxLiveObjects - state.liveObjects.size();
+  const auto &selected = ResolveHeapType(env, Get(env, input, "selector"));
+  const bool includeSubclasses = OptionalBool(env, input, "subclasses", true);
+  const uint32_t available = kMaxLiveObjects - static_cast<uint32_t>(state.liveObjects.size());
   if (available == 0) throw Error{"SIZE_LIMIT", "Release live object handles before querying again"};
+  napi_value limitVal = Get(env, input, "limit");
+  bool hasUserLimit = false;
+  uint32_t queryLimit = available;
+  if (TypeOf(env, limitVal) != napi_undefined) {
+    uint32_t requested = 0;
+    Check(napi_get_value_uint32(env, limitVal, &requested));
+    if (requested == 0 || requested > kMaxLiveObjects)
+      throw Error{"ARGUMENT_MISMATCH", "Choose limit must be between 1 and " + std::to_string(kMaxLiveObjects)};
+    hasUserLimit = true;
+    queryLimit = std::min(available, requested);
+  }
   napi_value prototype, matches, result;
   Check(napi_get_reference_value(env, selected.prototype, &prototype));
   if (!hasStock) {
     napi_value args[] = {prototype, nullptr};
-    Check(napi_create_uint32(env, available, &args[1]));
+    Check(napi_create_uint32(env, queryLimit, &args[1]));
     const napi_status status = napi_call_function(env, tools, query, 2, args, &matches);
     bool pending; Check(napi_is_exception_pending(env, &pending));
     if (pending) throw Error{"LIVE_HEAP_QUERY_FAILED", ExceptionMessage(env)};
     Check(status);
   } else {
-    switch (QueryStockHeap(env, prototype, available, matches)) {
+    switch (QueryStockHeap(env, prototype, queryLimit, includeSubclasses, hasUserLimit, matches)) {
       case StockHeapResult::Success: break;
       case StockHeapResult::Unavailable:
         throw Error{"LIVE_HEAP_CHOOSE_UNSUPPORTED", "Stock VM heap query is not available"};
@@ -575,15 +1111,26 @@ napi_value ChooseLiveObjects(napi_env env, napi_value selector, Request &request
     throw Error{"SIZE_LIMIT", "Live object handle limit exceeded"};
   Check(napi_create_array_with_length(env, count, &result));
   for (uint32_t i = 0; i < count; i++) {
-    napi_value receiver = Element(env, matches, i), token;
+    napi_value receiver = Element(env, matches, i);
     if (TypeOf(env, receiver) != napi_object)
       throw Error{"LIVE_HEAP_QUERY_FAILED", "The Ark VM returned a non-object match"};
-    Check(napi_create_uint32(env, RetainObject(env, receiver, request), &token));
-    Check(napi_set_element(env, result, i, token));
+    Check(napi_set_element(env, result, i, EncodeReference(env, receiver, request)));
   }
   return result;
 }
 void ReapLiveObjects(napi_env env, uint32_t discardedTicket = 0) {
+  std::vector<std::pair<uint32_t, uint32_t>> explicitReaps;
+  {
+    std::lock_guard<std::mutex> lock(state.mutex);
+    explicitReaps.swap(state.pendingObjectReaps);
+  }
+  for (const auto &entry : explicitReaps) {
+    auto found = state.liveObjects.find(entry.second);
+    if (found != state.liveObjects.end() && found->second.session == entry.first) {
+      napi_delete_reference(env, found->second.receiver);
+      state.liveObjects.erase(found);
+    }
+  }
   for (auto i = state.liveObjects.begin(); i != state.liveObjects.end(); ) {
     const auto &object = i->second;
     bool keep;
@@ -600,9 +1147,17 @@ void ReapLiveObjects(napi_env env, uint32_t discardedTicket = 0) {
     }
   }
 }
+void DecrementPendingCallbackCount(uint32_t session) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  auto it = state.pendingCallbackCounts.find(session);
+  if (it != state.pendingCallbackCounts.end() && it->second > 0) {
+    if (--it->second == 0) state.pendingCallbackCounts.erase(it);
+  }
+}
 using CallbackCallEntry = std::map<uint32_t, CallbackCall>::iterator;
 CallbackCallEntry FinishCallbackCall(napi_env env, CallbackCallEntry entry, bool reject, napi_value value) {
   const auto &call = entry->second;
+  if (call.ticket == 0) DecrementPendingCallbackCount(call.callback.session);
   Check(reject ? napi_reject_deferred(env, call.deferred, value) : napi_resolve_deferred(env, call.deferred, value));
   if (call.arguments != nullptr) napi_delete_reference(env, call.arguments);
   return state.callbackCalls.erase(entry);
@@ -648,11 +1203,11 @@ void ReapCallbacks(napi_env env, const std::set<uint32_t> &sessions, uint32_t di
 }
 napi_value InvokeScriptCallback(napi_env env, napi_callback_info info) {
   try {
-    size_t count = 17;
-    napi_value values[17];
+    size_t count = 33;
+    napi_value values[33];
     void *data = nullptr;
     Check(napi_get_cb_info(env, info, &count, values, nullptr, &data));
-    if (count > 16) throw Error{"ARGUMENT_MISMATCH", "At most 16 callback arguments are supported"};
+    if (count > 32) throw Error{"ARGUMENT_MISMATCH", "At most 32 callback arguments are supported"};
     const auto token = *static_cast<const CallbackToken *>(data);
     bool active;
     { std::lock_guard<std::mutex> lock(state.mutex); active = state.sessions.count(token.session) != 0; }
@@ -673,6 +1228,10 @@ napi_value InvokeScriptCallback(napi_env env, napi_callback_info info) {
       if (call->second.arguments != nullptr) napi_delete_reference(env, call->second.arguments);
       state.callbackCalls.erase(call);
       throw;
+    }
+    {
+      std::lock_guard<std::mutex> lock(state.mutex);
+      state.pendingCallbackCounts[token.session]++;
     }
     return promise;
   } catch (const Error &error) {
@@ -696,6 +1255,7 @@ napi_value ExecuteCallback(napi_env env, const std::string &operation, napi_valu
       if (!request.delivered) request.delivered = std::make_shared<bool>(false);
       call.delivered = request.delivered;
       call.ticket = request.id;
+      DecrementPendingCallbackCount(call.callback.session);
       request.callbackDelivery = entry.first;
       napi_value arguments, wire;
       Check(napi_get_reference_value(env, call.arguments, &arguments));
@@ -798,7 +1358,7 @@ napi_value DiscoverMethods(napi_env env, napi_value receiver, const std::string 
       napi_value function = DescriptorValue(env, describe());
       if (function == nullptr) { skipped++; return true; }
       if (TypeOf(env, function) != napi_function) return true;
-      if (index == 64 || state.discovered.size() + staged.size() >= 256 || state.next_discovery == 0)
+      if (index == 256 || state.discovered.size() + staged.size() >= 1024 || state.next_discovery == 0)
         return false;
       const std::string id = "discovered:" + std::to_string(request.session) + ":" + std::to_string(state.next_discovery++);
       if (!request.delivered) request.delivered = std::make_shared<bool>(false);
@@ -832,9 +1392,37 @@ napi_value DiscoverMethods(napi_env env, napi_value receiver, const std::string 
   }
 }
 napi_value ExecuteObject(napi_env env, const std::string &operation, napi_value input, Request &request) {
+  if (operation == "heap.object.releaseMany") {
+    napi_value list = Get(env, input, "objects");
+    const uint32_t count = ArraySize(env, list);
+    if (count > kMaxLiveObjects) throw Error{"SIZE_LIMIT", "Too many object IDs to release"};
+    uint32_t released = 0;
+    for (uint32_t i = 0; i < count; i++) {
+      uint32_t id = 0;
+      Check(napi_get_value_uint32(env, Element(env, list, i), &id));
+      auto found = state.liveObjects.find(id);
+      if (found != state.liveObjects.end() && found->second.session == request.session) {
+        napi_delete_reference(env, found->second.receiver);
+        state.liveObjects.erase(found);
+        released++;
+      }
+    }
+    napi_value result;
+    Check(napi_create_uint32(env, released, &result));
+    return result;
+  }
   napi_value token = Get(env, input, "object");
   napi_value receiver = ResolveObject(env, token, request.session);
-  if (operation == "heap.object.inspect") return InspectLiveObject(env, receiver);
+  if (operation == "heap.object.inspect") return InspectLiveObject(env, receiver, input);
+  if (operation == "heap.object.dump") {
+    const uint32_t maxDepth = OptionalUint32(env, input, "depth", 2, 8);
+    const uint32_t maxKeys = OptionalUint32(env, input, "maxKeys", 64, 512);
+    const uint32_t maxItems = OptionalUint32(env, input, "maxItems", 64, 512);
+    const size_t maxStringBytes = OptionalUint32(env, input, "maxStringBytes", 1024, 65536);
+    size_t textBudget = 512 * 1024;
+    std::vector<napi_value> visiting;
+    return DumpValue(env, receiver, maxDepth, maxKeys, maxItems, maxStringBytes, textBudget, visiting, 0);
+  }
   if (operation == "heap.object.discover") {
     uint32_t id; Check(napi_get_value_uint32(env, token, &id));
     const auto kind = TypeOf(env, receiver) == napi_function ? "static" : "instance";
@@ -852,10 +1440,53 @@ napi_value ExecuteObject(napi_env env, const std::string &operation, napi_value 
     bool equal; Check(napi_strict_equals(env, receiver, other, &equal));
     napi_value result; Check(napi_get_boolean(env, equal, &result)); return result;
   }
+  if (operation == "heap.object.instanceOf") {
+    napi_value ctor = nullptr;
+    napi_value otherToken = Get(env, input, "other");
+    if (TypeOf(env, otherToken) != napi_undefined) {
+      ctor = ResolveObject(env, otherToken, request.session);
+    } else {
+      const auto &type = ResolveHeapType(env, Get(env, input, "selector"));
+      Check(napi_get_reference_value(env, type.constructor, &ctor));
+    }
+    if (TypeOf(env, ctor) != napi_function)
+      throw Error{"ARGUMENT_MISMATCH", "Expected a class constructor for instanceOf"};
+    bool matched = false;
+    CheckCall(env, napi_instanceof(env, receiver, ctor, &matched));
+    napi_value result; Check(napi_get_boolean(env, matched, &result)); return result;
+  }
+  if (operation == "heap.object.toString") {
+    napi_value text;
+    CheckCall(env, napi_coerce_to_string(env, receiver, &text));
+    return String(env, Text(env, text));
+  }
   if (operation == "heap.object.wait") {
     bool promise; Check(napi_is_promise(env, receiver, &promise));
     if (!promise) throw Error{"ARGUMENT_MISMATCH", "Expected an ArkTS Promise"};
     return WaitPromise(env, receiver, request);
+  }
+  if (operation == "heap.object.has" || operation == "heap.object.delete") {
+    napi_value key = Get(env, input, "property");
+    if (TypeOf(env, key) != napi_string) throw Error{"ARGUMENT_MISMATCH", "Expected a property name"};
+    bool ok = false;
+    if (operation == "heap.object.has") {
+      const bool ownOnly = OptionalBool(env, input, "ownOnly", false);
+      CheckCall(env, ownOnly ? napi_has_own_property(env, receiver, key, &ok)
+                             : napi_has_property(env, receiver, key, &ok));
+    } else {
+      CheckCall(env, napi_delete_property(env, receiver, key, &ok));
+    }
+    napi_value result; Check(napi_get_boolean(env, ok, &result)); return result;
+  }
+  if (operation == "heap.object.keys") {
+    const bool enumerableOnly = OptionalBool(env, input, "enumerableOnly", false);
+    const napi_key_filter filter = static_cast<napi_key_filter>(
+        napi_key_skip_symbols | (enumerableOnly ? napi_key_enumerable : napi_key_all_properties));
+    napi_value names;
+    Check(napi_get_all_property_names(env, receiver, napi_key_own_only, filter,
+        napi_key_numbers_to_strings, &names));
+    if (ArraySize(env, names) > 8192) throw Error{"SIZE_LIMIT", "Object has too many own keys"};
+    return names;
   }
   if (operation == "heap.object.get" || operation == "heap.object.set") {
     napi_value key = Get(env, input, "property");
@@ -869,12 +1500,39 @@ napi_value ExecuteObject(napi_env env, const std::string &operation, napi_value 
     CheckCall(env, napi_get_property(env, receiver, key, &value));
     return EncodeValue(env, value, request);
   }
+  if (operation == "heap.object.bytes" || operation == "heap.object.writeBytes") {
+    uint8_t *raw = nullptr;
+    size_t byteLength = 0;
+    std::string viewName;
+    if (!SafeBytesInfo(env, receiver, raw, byteLength, viewName))
+      throw Error{"ARGUMENT_MISMATCH", "Expected an ArrayBuffer, TypedArray, or DataView"};
+    const uint32_t offset = OptionalUint32(env, input, "offset", 0, 0xffffffffu);
+    if (offset > byteLength) throw Error{"ARGUMENT_MISMATCH", "Byte offset out of range"};
+    if (operation == "heap.object.writeBytes") {
+      const auto bytes = DecodeBase64(Text(env, Get(env, input, "base64")));
+      if (bytes.size() > byteLength - offset) throw Error{"ARGUMENT_MISMATCH", "Write exceeds buffer length"};
+      if (!bytes.empty() && raw != nullptr) std::memcpy(raw + offset, bytes.data(), bytes.size());
+      napi_value result; Check(napi_create_uint32(env, static_cast<uint32_t>(bytes.size()), &result));
+      return result;
+    }
+    const uint32_t maxChunk = 1024 * 1024;
+    const uint32_t remaining = static_cast<uint32_t>(std::min<size_t>(byteLength - offset, maxChunk));
+    const uint32_t length = OptionalUint32(env, input, "length", remaining, maxChunk);
+    if (length > byteLength - offset) throw Error{"ARGUMENT_MISMATCH", "Byte slice length out of range"};
+    napi_value result = Object(env);
+    SetText(env, result, "view", viewName);
+    SetNumber(env, result, "byteLength", static_cast<uint32_t>(std::min<size_t>(byteLength, 0xffffffffu)));
+    SetNumber(env, result, "offset", offset);
+    SetNumber(env, result, "length", length);
+    SetText(env, result, "base64", (length > 0 && raw != nullptr) ? EncodeBase64(raw + offset, length) : std::string{});
+    return result;
+  }
   if (operation == "heap.object.items") {
     const uint32_t size = ArraySize(env, receiver);
     uint32_t offset, limit;
     Check(napi_get_value_uint32(env, Get(env, input, "offset"), &offset));
     Check(napi_get_value_uint32(env, Get(env, input, "limit"), &limit));
-    if (offset > size || limit > 256) throw Error{"ARGUMENT_MISMATCH", "Invalid array slice"};
+    if (offset > size || limit > 4096) throw Error{"ARGUMENT_MISMATCH", "Invalid array slice"};
     const uint32_t count = std::min(size - offset, limit);
     napi_value result; Check(napi_create_array_with_length(env, count, &result));
     for (uint32_t i = 0; i < count; i++) {
@@ -888,8 +1546,13 @@ napi_value ExecuteObject(napi_env env, const std::string &operation, napi_value 
     if (TypeOf(env, receiver) != napi_function) throw Error{"METHOD_NOT_FOUND", "Expected an ArkTS function"};
     napi_value arguments = Get(env, input, "arguments");
     if (operation == "heap.object.call") {
-      napi_value undefined; Check(napi_get_undefined(env, &undefined));
-      return InvokeValue(env, undefined, receiver, arguments, request, ShouldWait(env, input));
+      napi_value thisArg;
+      napi_value thisInput = Get(env, input, "thisArg");
+      if (TypeOf(env, thisInput) != napi_undefined)
+        thisArg = DecodeValue(env, thisInput, request.session);
+      else
+        Check(napi_get_undefined(env, &thisArg));
+      return InvokeValue(env, thisArg, receiver, arguments, request, ShouldWait(env, input));
     }
     auto values = CallArguments(env, arguments, request.session);
     napi_value result;
@@ -903,6 +1566,36 @@ napi_value ExecuteObject(napi_env env, const std::string &operation, napi_value 
     CheckCall(env, napi_get_property(env, receiver, name, &function));
     if (TypeOf(env, function) != napi_function)
       throw Error{"METHOD_NOT_FOUND", "No callable property matches the method name"};
+    return InvokeValue(env, receiver, function, Get(env, input, "arguments"), request, ShouldWait(env, input));
+  }
+  if (operation == "heap.object.invokeSuper") {
+    napi_value name = Get(env, input, "method");
+    if (TypeOf(env, name) != napi_string)
+      throw Error{"ARGUMENT_MISMATCH", "Expected a method name"};
+    const uint32_t explicitDepth = OptionalUint32(env, input, "depth", 0, 32);
+    const uint32_t startDepth = explicitDepth > 0 ? explicitDepth : (TypeOf(env, receiver) == napi_function ? 1 : 2);
+    napi_value current = receiver;
+    for (uint32_t d = 0; d < startDepth; d++) {
+      napi_value next;
+      Check(napi_get_prototype(env, current, &next));
+      const auto nextType = TypeOf(env, next);
+      if (nextType != napi_object && nextType != napi_function)
+        throw Error{"METHOD_NOT_FOUND", "No superclass prototype at the requested depth"};
+      current = next;
+    }
+    napi_value function = nullptr;
+    if (explicitDepth > 0) {
+      napi_value global; Check(napi_get_global(env, &global));
+      napi_value objectCtor = Get(env, global, "Object");
+      napi_value getDesc = Get(env, objectCtor, "getOwnPropertyDescriptor");
+      napi_value args[2] = {current, name}, desc;
+      Check(napi_call_function(env, objectCtor, getDesc, 2, args, &desc));
+      if (TypeOf(env, desc) == napi_object) function = DescriptorValue(env, desc);
+    } else {
+      CheckCall(env, napi_get_property(env, current, name, &function));
+    }
+    if (function == nullptr || TypeOf(env, function) != napi_function)
+      throw Error{"METHOD_NOT_FOUND", "No callable superclass method matches the name"};
     return InvokeValue(env, receiver, function, Get(env, input, "arguments"), request, ShouldWait(env, input));
   }
   throw Error{"UNSUPPORTED_OPERATION", "Unknown live object operation"};
@@ -1024,8 +1717,13 @@ napi_value Execute(napi_env env, napi_value request, Request &transport) {
     SetNumber(env, result, "nextOffset", offset + chunk.size());
     return result;
   }
+  if (operation == "global.get") {
+    napi_value global;
+    Check(napi_get_global(env, &global));
+    return EncodeReference(env, global, transport);
+  }
   if (operation == "heap.choose")
-    return ChooseLiveObjects(env, Get(env, request, "selector"), transport);
+    return ChooseLiveObjects(env, request, transport);
   if (operation == "heap.types") {
     napi_value types;
     Check(napi_create_array_with_length(env, state.heapTypes.size(), &types));
@@ -1059,7 +1757,7 @@ napi_value Execute(napi_env env, napi_value request, Request &transport) {
   }
   if (operation == "capabilities") {
     napi_value info = Object(env);
-    SetText(env, info, "version", "0.2.0");
+    SetText(env, info, "version", "0.3.0");
     SetText(env, info, "coverage", "registered-methods-and-root-property-discovery");
     SetText(env, info, "transport", "precompiled-napi-threadsafe-function");
     SetBool(env, info, "observation", false);
@@ -1067,6 +1765,9 @@ napi_value Execute(napi_env env, napi_value request, Request &transport) {
     SetBool(env, info, "typeCatalog", true);
     SetBool(env, info, "asynchronousResults", true);
     SetBool(env, info, "callbacks", true);
+    SetBool(env, info, "subclassChoose", HasStockHeapQuery());
+    SetBool(env, info, "binaryMarshaling", true);
+    SetBool(env, info, "structuredErrors", true);
     SetNumber(env, info, "registeredCallbacks", state.callbacks.size());
     SetNumber(env, info, "pendingCallbacks", state.callbackCalls.size());
     SetBool(env, info, "nonPublicDiscovery", true);
@@ -1109,7 +1810,11 @@ napi_value Execute(napi_env env, napi_value request, Request &transport) {
   const napi_status status = napi_call_function(env, receiver, function, values.size(), values.data(), &result);
   bool pending;
   Check(napi_is_exception_pending(env, &pending));
-  if (pending) throw Error{"ARKTS_EXCEPTION", ExceptionMessage(env)};
+  if (pending) {
+    napi_value exception;
+    Check(napi_get_and_clear_last_exception(env, &exception));
+    throw CaptureArkException(env, exception, "ARKTS_EXCEPTION", "ArkTS threw an exception");
+  }
   Check(status);
   if (!Matches(env, result, method.result))
     throw Error{"RETURN_TYPE_MISMATCH", "Return value does not match " + method.result};
@@ -1135,6 +1840,9 @@ void FinishRequest(napi_env env, Request &request, Respond respond) {
       napi_value detail = Object(env);
       SetText(env, detail, "code", error.code);
       SetText(env, detail, "message", error.message);
+      if (!error.arktsName.empty()) SetText(env, detail, "arktsName", error.arktsName);
+      if (!error.arktsCode.empty()) SetText(env, detail, "arktsCode", error.arktsCode);
+      if (!error.arktsStack.empty()) SetText(env, detail, "arktsStack", error.arktsStack);
       Set(env, response, "error", detail);
     }
     SetNumber(env, response, "registrationThread", state.owner);
@@ -1203,6 +1911,8 @@ void Cleanup(void *) {
     state.ready = false;
     state.sessions.clear();
     state.requests.clear();
+    state.pendingCallbackCounts.clear();
+    state.pendingObjectReaps.clear();
     queue = state.queue;
     state.queue = nullptr;
   }
@@ -1351,6 +2061,16 @@ napi_value RegisterHeapType(napi_env env, napi_callback_info info) {
   }
 }
 napi_value Init(napi_env env, napi_value exports) {
+  napi_property_descriptor attachDesc = {"attach", nullptr,
+    [](napi_env env, napi_callback_info) -> napi_value {
+      try {
+        Initialize(env);
+        napi_value result; Check(napi_get_undefined(env, &result)); return result;
+      } catch (const Error &error) {
+        ClearException(env); napi_throw_error(env, error.code.c_str(), error.message.c_str()); return nullptr;
+      }
+    }, nullptr, nullptr, nullptr, napi_default, nullptr};
+  napi_define_properties(env, exports, 1, &attachDesc);
   napi_property_descriptor descriptor = {"registerRoot", nullptr, RegisterRoot, nullptr, nullptr, nullptr, napi_default, nullptr};
   napi_define_properties(env, exports, 1, &descriptor);
   napi_property_descriptor heap = {"registerHeapSnapshotter", nullptr,
@@ -1403,6 +2123,16 @@ __attribute__((constructor)) void Register() { napi_module_register(&module); }
 
 #define BRIDGE_EXPORT extern "C" __attribute__((visibility("default")))
 
+BRIDGE_EXPORT uint32_t frida_arkts_bridge_ready() {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return state.ready ? 1u : 0u;
+}
+BRIDGE_EXPORT uint32_t frida_arkts_bridge_pending_callbacks(uint32_t session) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (!state.ready || state.sessions.count(session) == 0) return 0;
+  const auto it = state.pendingCallbackCounts.find(session);
+  return it == state.pendingCallbackCounts.end() ? 0u : it->second;
+}
 BRIDGE_EXPORT uint32_t frida_arkts_bridge_open() {
   std::lock_guard<std::mutex> lock(state.mutex);
   if (!state.ready || state.sessions.size() >= kMaxSessions || state.next_session == 0) return 0;
@@ -1459,9 +2189,18 @@ BRIDGE_EXPORT uint32_t frida_arkts_bridge_release(uint32_t session, uint32_t tic
   if (abandoned) QueueResourceReap();
   return 1;
 }
+BRIDGE_EXPORT uint32_t frida_arkts_bridge_release_object(uint32_t session, uint32_t objectId) {
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (!state.ready || state.sessions.count(session) == 0 || objectId == 0) return 0;
+  if (state.pendingObjectReaps.size() >= kMaxLiveObjects * 2) return 0;
+  state.pendingObjectReaps.emplace_back(session, objectId);
+  QueueResourceReap();
+  return 1;
+}
 BRIDGE_EXPORT uint32_t frida_arkts_bridge_close(uint32_t session) {
   std::lock_guard<std::mutex> lock(state.mutex);
   const uint32_t removed = state.sessions.erase(session);
+  state.pendingCallbackCounts.erase(session);
   for (auto i = state.requests.begin(); i != state.requests.end(); ) {
     if (i->second->session == session) i = state.requests.erase(i);
     else ++i;

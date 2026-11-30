@@ -9,6 +9,7 @@ rpc.exports.liveChoose = async function (expectBackend) {
   assert(Process.codeSigningPolicy === 'required', 'Expected required code signing');
   const tracer = /^TracerPid:\s*(\d+)/m.exec(File.readAllText('/proc/self/status'));
   assert(tracer && Number(tracer[1]) === 0, 'Expected a process without a tracer');
+  assert(ArkTS.available === true, 'Expected ArkTS.available to be true');
   const bridge = ArkTS.connect({ timeout: 20000 });
   const name = 'HeapOnlyEntity';
   const selector = { name, module: 'entry', file: 'ets/fixtures/HeapFixtures.ets' };
@@ -39,16 +40,17 @@ rpc.exports.liveChoose = async function (expectBackend) {
         values = (await Promise.all(handles.map(object => object.reveal()))).sort((a, b) => a - b);
         assert(JSON.stringify(values) === '[30,31,32]', 'Unexpected live fixture instances: ' + JSON.stringify(values));
       } finally {
-        await Promise.all(handles.map(object => object.release()));
+        await Promise.all(handles.map(object => object.$release()));
       }
-      await reject(() => handles[0].inspect(), 'OBJECT_HANDLE_INVALID');
+      await reject(() => handles[0].$inspect(), 'OBJECT_HANDLE_INVALID');
       await reject(() => handles[0].reveal(), 'OBJECT_HANDLE_INVALID');
     }
     threadCheck();
     const orphaned = await bridge.choose(selector);
     const object = orphaned[0];
     assert(await Promise.resolve(object) === object, 'Live object must survive Promise adoption');
-    const inspection = await object.inspect();
+    assert(object.$className === 'HeapOnlyEntity', 'Expected synchronous $className, got ' + object.$className);
+    const inspection = await object.$inspect();
     const member = (name, depth) =>
       inspection.members.find(item => item.name === name && item.declaringDepth === depth);
     const value = member('value', 0);
@@ -57,6 +59,7 @@ rpc.exports.liveChoose = async function (expectBackend) {
     const note = member('note', 0);
     const preview = member('preview', 1);
     assert(!inspection.truncated, 'Unexpected truncation of fixture inspection');
+    assert(inspection.className === 'HeapOnlyEntity', 'Inspection className mismatch');
     assert(value?.kind === 'data' && value.valueType === 'number' && values.includes(value.value),
       'Missing current private value');
     assert(marker?.value === 'arkts-heap-only-' + (value.value - 30), 'Wrong object identity');
@@ -69,18 +72,18 @@ rpc.exports.liveChoose = async function (expectBackend) {
     await reject(() => object.missingFixtureMethod(), 'METHOD_NOT_FOUND');
     assert(await object.advance(5) === value.value + 5, 'Direct call did not update its receiver');
     try {
-      const updated = await object.inspect();
+      const updated = await object.$inspect();
       assert(updated.members.find(item => item.name === 'value')?.value === value.value + 5,
         'Inspection did not read the current receiver');
     } finally {
-      await object.invoke('advance', [-5]);
+      await object.$invoke('advance', [-5]);
     }
     threadCheck();
     const foreign = ArkTS.connect();
     try {
-      await reject(() => foreign._request({ operation: 'heap.object.inspect', object: object._id }),
+      await reject(() => foreign._request({ operation: 'heap.object.inspect', object: object.$id }),
         'OBJECT_HANDLE_INVALID');
-      await reject(() => foreign._request({ operation: 'heap.object.release', object: object._id }),
+      await reject(() => foreign._request({ operation: 'heap.object.release', object: object.$id }),
         'OBJECT_HANDLE_INVALID');
       assert((await foreign.capabilities()).liveObjectHandles === 3, 'Expected three retained objects');
     } finally {
@@ -92,6 +95,7 @@ rpc.exports.liveChoose = async function (expectBackend) {
     return { backend: true, values, inspected: true, directCalls: ['reveal', 'fixtureKind', 'advance'], released: true };
   } finally {
     bridge.close();
+    ArkTS.close();
   }
 };
 
@@ -118,7 +122,7 @@ rpc.exports.stockLiveChooseLifetime = async function () {
     if (JSON.stringify(before) !== '[30,31,32]' || JSON.stringify(after) !== '[30,31,32]')
       throw new Error('Unexpected instance values across collection');
 
-    await Promise.all(objects.map(object => object.release()));
+    await Promise.all(objects.map(object => object.$release()));
     await collect();
     const remaining = await bridge.choose('HeapOnlyEntity');
     if (remaining.length !== 0) throw new Error('Released instances still match after collection');
@@ -136,47 +140,47 @@ rpc.exports.objectValues = async function () {
     const type = types.find(item => item.name === 'HeapOnlyEntity' && item.module === 'entry');
     if (type === undefined) throw new Error('Fixture type was not discoverable');
     const constructor = await bridge.use(type);
-    const object = await constructor.create(17);
-    const other = await constructor.create(18);
+    const object = await constructor.$new(17);
+    const other = await constructor.$new(18);
     if (await object.reveal() !== 47 || await other.reveal() !== 48)
       throw new Error('Constructor or receiver identity mismatch');
     const alias = await object.echoObject(other);
-    if (!(await alias.sameObject(other)) || await alias.sameObject(object))
+    if (!(await alias.$sameObject(other)) || await alias.$sameObject(object))
       throw new Error('Reference argument/return lost its identity');
     const payload = { label: 'copied', codes: [4, null, undefined], member: alias };
     Object.defineProperty(payload, '__proto__', { value: 'data-key', enumerable: true });
-    await object.set('payload', payload);
-    const copied = await object.get('payload');
-    const array = await copied.get('codes');
-    const items = await array.items();
-    if (await copied.get('label') !== 'copied' || await copied.get('__proto__') !== 'data-key' ||
-        await array.get('length') !== 3 || items[0] !== 4 || items[1] !== null || items[2] !== undefined)
+    await object.$set('payload', payload);
+    const copied = await object.$get('payload');
+    const array = await copied.$get('codes');
+    const items = await array.$items();
+    if (await copied.$get('label') !== 'copied' || await copied.$get('__proto__') !== 'data-key' ||
+        await array.$get('length') !== 3 || items[0] !== 4 || items[1] !== null || items[2] !== undefined)
       throw new Error('Value conversion mismatch');
-    const nested = await copied.get('member');
-    if (!(await nested.sameObject(other))) throw new Error('Nested reference lost its identity');
+    const nested = await copied.$get('member');
+    if (!(await nested.$sameObject(other))) throw new Error('Nested reference lost its identity');
     const multiplier = await object.multiplier(3);
-    if (await multiplier.call(7) !== 21) throw new Error('Returned ArkTS function did not retain its capture');
-    await multiplier.release();
+    if (await multiplier.$call(7) !== 21) throw new Error('Returned ArkTS function did not retain its capture');
+    await multiplier.$release();
     const snapshot = await bridge.captureHeapSnapshot();
     await bridge.releaseHeapSnapshot(snapshot.id);
     if (await object.reveal() !== 47 || await alias.reveal() !== 48)
       throw new Error('Constructed or returned references did not survive collection');
-    const promise = await object.invoke('later', [20], { await: false });
-    const [direct, waited] = await Promise.all([other.later(10), promise.wait()]);
-    if (!(await direct.sameObject(other)) || !(await waited.sameObject(object)))
+    const promise = await object.$invoke('later', [20], { await: false });
+    const [direct, waited] = await Promise.all([other.later(10), promise.$wait()]);
+    if (!(await direct.$sameObject(other)) || !(await waited.$sameObject(object)))
       throw new Error('Promise completion lost its returned object');
-    await promise.release();
+    await promise.$release();
     let rejection;
     try { await object.rejectLater('m3a rejected'); } catch (error) { rejection = error; }
     if (rejection?.code !== 'ARKTS_REJECTION' || !rejection.message.includes('m3a rejected'))
       throw new Error('ArkTS Promise rejection was lost');
 
     const foreignType = await foreign.use(type);
-    const foreignObject = await foreignType.create(19);
+    const foreignObject = await foreignType.$new(19);
     let failure;
     try { await object.echoObject(foreignObject); } catch (error) { failure = error.code; }
     if (failure !== 'OBJECT_HANDLE_INVALID') throw new Error('Foreign object was accepted');
-    await other.release();
+    await other.$release();
     if (await alias.reveal() !== 48) throw new Error('Releasing one handle invalidated its alias');
     failure = undefined;
     try { await object.echoObject(other); } catch (error) { failure = error.code; }
@@ -185,7 +189,7 @@ rpc.exports.objectValues = async function () {
       try {
         return await item.advance(5);
       } finally {
-        await item.release();
+        await item.$release();
       }
     });
     const reentered = await Promise.all([object.withCallback(callback), alias.withCallback(callback)]);
@@ -195,7 +199,7 @@ rpc.exports.objectValues = async function () {
     try { await object.withCallback(callback); } catch (error) { failure = error.code; }
     if (failure !== 'CALLBACK_CLOSED') throw new Error('Released callback was accepted');
     const rejecting = await bridge.callback(async item => {
-      await item.release();
+      await item.$release();
       throw new Error('m3a callback rejected');
     });
     try {
@@ -210,7 +214,7 @@ rpc.exports.objectValues = async function () {
     const active = new Promise(resolve => { entered = resolve; });
     const suspended = new Promise(resolve => { resume = resolve; });
     const cancelled = await bridge.callback(async item => {
-      await item.release();
+      await item.$release();
       entered();
       await suspended;
       return 1;
@@ -262,15 +266,17 @@ rpc.exports.catalogDispatch = async function () {
     const left = await find('CatalogA.ets');
     const right = await find('CatalogB.ets');
     if (await left.origin() !== 'catalog-a') throw new Error('Private static method was not resolved');
-    const a = await left.create('first');
-    const b = await right.create('second');
+    const a = await left.$new('first');
+    const b = await right.$new('second');
     if (await a.label() !== 'A:first' || await a.dispatch(b) !== 'B:second')
       throw new Error('Method or interface dispatch reached the wrong implementation');
+    if (await a.$super.label() !== 'base')
+      throw new Error('$super.label() did not reach CatalogBase');
     const generic = await a.keep(b);
-    if (!(await generic.sameObject(b))) throw new Error('Generic call lost the returned reference');
+    if (!(await generic.$sameObject(b))) throw new Error('Generic call lost the returned reference');
     if (await a.format(23) !== 'number:23' || await a.format('text') !== 'string:text')
       throw new Error('The emitted overload implementation did not see the input type');
-    const { methods } = await a.discoverMethods();
+    const { methods } = await a.$discoverMethods();
     const labels = methods.filter(method => method.name === 'label').sort((x, y) => x.declaringDepth - y.declaringDepth);
     if (labels.length !== 2 || labels[0].id === labels[1].id ||
         await bridge.invokeDiscovered(labels[0].id) !== 'A:first' ||
@@ -278,8 +284,200 @@ rpc.exports.catalogDispatch = async function () {
       throw new Error('Declaring method identities did not preserve the override and base implementation');
     await Promise.all(methods.map(method => bridge.releaseDiscovered(method.id)));
     return { files: entries.map(type => type.file).sort(), collision: failure,
-      interfaceDispatch: true, genericIdentity: true, overloadValues: true, methodIdentities: true };
+      interfaceDispatch: true, genericIdentity: true, overloadValues: true, methodIdentities: true, superShortcut: true };
   } finally {
     bridge.close();
+  }
+};
+
+rpc.exports.ergonomics = async function () {
+  function assert(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  assert(ArkTS.available === true, 'ArkTS.available must be true');
+  ArkTS.configure({ timeout: 20000 });
+  try {
+    // 1. Top-level ArkTS.perform auto-releases scoped handles while keeping retained ones.
+    let retainedSub;
+    const performSummary = await ArkTS.perform(async ark => {
+      const globalObj = await ark.global();
+      assert(await globalObj.$has('Object'), 'globalThis must have Object');
+      assert(typeof (await globalObj.$toString()) === 'string', '$toString failed on globalThis');
+
+      // 2. Method-name collision freedom: ArkTS get/set/release/inspect/invoke/create/wait & Map.get/set.
+      const Service = await ark.use('CollidingService');
+      const svc = await Service.$new();
+      assert(svc.$className === 'CollidingService', 'Expected CollidingService $className');
+      assert(await svc.get('init') === 'ready', 'ArkTS .get() collided with bridge');
+      assert(await svc.set('k', 'v') === 'k=v', 'ArkTS .set() collided with bridge');
+      assert(await svc.get('k') === 'v', 'ArkTS .set() did not persist');
+      assert(await svc.release('done') === 'arkts-release:done', 'ArkTS .release() collided with bridge');
+      assert(await svc.inspect() === 'arkts-inspect:2', 'ArkTS .inspect() collided with bridge');
+      assert(await svc.invoke('ping') === 'arkts-invoke:ping', 'ArkTS .invoke() collided with bridge');
+      assert(await svc.create('item') === 'arkts-create:item', 'ArkTS .create() collided with bridge');
+      assert(await svc.wait(5) === 'arkts-wait:5', 'ArkTS .wait() collided with bridge');
+      const map = await svc.makeMap();
+      assert(await map.get('k') === 'v', 'Real ArkTS Map.get() collided with bridge');
+      await map.set('m2', 'ok');
+      assert(await map.get('m2') === 'ok', 'Real ArkTS Map.set() collided with bridge');
+
+      // 3. Reflection helpers: $instanceOf, $has, $delete, $keys, $dump, $super.
+      const Sub = await ark.use('HeapSubEntity');
+      const sub = await Sub.$new(7, 'hero');
+      assert(await sub.$instanceOf('HeapSubEntity') === true, '$instanceOf own class failed');
+      assert(await sub.$instanceOf('HeapOnlyEntity') === true, '$instanceOf parent class failed');
+      assert(await sub.$instanceOf('HeapFixtureBase') === true, '$instanceOf grandparent class failed');
+      assert(await sub.$instanceOf(Sub) === true, '$instanceOf constructor handle failed');
+      assert(await sub.$instanceOf('CollidingService') === false, '$instanceOf unrelated class should be false');
+      assert(await sub.describe() === 'sub:hero', 'Sub describe mismatch');
+      assert(await sub.$super.describe() === 'entity:37', '$super.describe() did not call HeapOnlyEntity.describe');
+      assert(await sub.$invokeSuper('describe', [], { depth: 3 }) === 'base', 'Explicit depth=3 super call failed');
+      await sub.$set('tempFlag', 123);
+      assert(await sub.$has('tempFlag', { ownOnly: true }) === true, '$has ownOnly failed');
+      const keys = await sub.$keys();
+      assert(keys.includes('tempFlag') && keys.includes('tag'), '$keys missed own properties');
+      assert(await sub.$delete('tempFlag') === true, '$delete failed');
+      assert(await sub.$has('tempFlag', { ownOnly: true }) === false, '$delete did not remove property');
+      const dumped = await sub.$dump({ depth: 2 });
+      assert(dumped.tag === 'hero' && dumped.marker === 'arkts-heap-only-7', '$dump did not snapshot fields');
+      const ownInspect = await sub.$inspect({ ownOnly: true, maxStringBytes: 512 });
+      assert(ownInspect.members.every(m => m.declaringDepth === 0), 'ownOnly inspect included prototype members');
+      assert(ownInspect.members.find(m => m.name === 'note')?.value?.length === 300, 'maxStringBytes override did not work');
+
+      retainedSub = ark.retain(sub);
+
+      // 4. Rich marshaling: special numbers, BigInt, Uint8Array/ArrayBuffer, Date, RegExp, >64KiB strings & bytes, void->undefined.
+      const Rich = await ark.use('RichValueFixture');
+      assert(Number.isNaN(await Rich.echoNumber(NaN)), 'NaN round-trip failed');
+      assert(await Rich.echoNumber(Infinity) === Infinity, 'Infinity round-trip failed');
+      assert(await Rich.echoNumber(-Infinity) === -Infinity, '-Infinity round-trip failed');
+      assert(Object.is(await Rich.echoNumber(-0), -0), '-0 round-trip failed');
+      assert(await Rich.nextBigInt(900719925474099312345n) === 900719925474099312346n, 'BigInt round-trip failed');
+      assert(await Rich.sumBytes(new Uint8Array([10, 20, 30, 40])) === 100, 'Uint8Array argument failed');
+      assert(await Rich.arrayBufferLength(new Uint8Array([1, 2, 3]).buffer) === 3, 'ArrayBuffer argument failed');
+      assert(await Rich.dateEpoch(new Date(1700000000000)) === 1700000000000, 'Date argument failed');
+      assert(await Rich.testRegExp(/arkts-\d+/i, 'ARKTS-42') === true, 'RegExp argument failed');
+      assert(await Rich.returnVoid() === undefined, 'void return should preserve undefined');
+
+      const largeText = await Rich.bigString(131072);
+      assert(largeText.length === 131072 && largeText[0] === 'Z', '128 KiB string transport failed');
+
+      const liveBuf = await Rich.makeBytes(98304); // 96 KiB (> 64 KiB!)
+      assert(liveBuf.$kind === 'bytes' && liveBuf.$byteLength === 98304, 'LiveBytes metadata mismatch');
+      const raw = await liveBuf.$bytes();
+      assert(raw instanceof Uint8Array && raw.length === 98304 && raw[0] === 0 && raw[255] === 255 && raw[98303] === (98303 & 0xff),
+        'LiveBytes $bytes() read mismatch');
+      await liveBuf.$writeBytes(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), 100);
+      assert(await Rich.readByteAt(liveBuf, 100) === 0xde && await Rich.readByteAt(liveBuf, 103) === 0xef,
+        'LiveBytes $writeBytes() did not mutate ArkTS buffer in-place');
+
+      // 5. Structured BusinessError fidelity (sync throw + async rejection).
+      let syncErr;
+      try { await Rich.throwBusinessError(15500001, 'bad param'); } catch (e) { syncErr = e; }
+      assert(syncErr?.code === 'ARKTS_EXCEPTION' && syncErr.arktsName === 'BusinessError' &&
+        syncErr.arktsCode === '15500001' && typeof syncErr.arktsStack === 'string' && syncErr.arktsStack.length > 0,
+        'Sync BusinessError metadata missing: ' + JSON.stringify(syncErr));
+
+      let asyncErr;
+      try { await Rich.rejectBusinessError(15500002, 'async fail'); } catch (e) { asyncErr = e; }
+      assert(asyncErr?.code === 'ARKTS_REJECTION' && asyncErr.arktsName === 'BusinessError' &&
+        asyncErr.arktsCode === '15500002' && typeof asyncErr.arktsStack === 'string' && asyncErr.arktsStack.length > 0,
+        'Async BusinessError metadata missing: ' + JSON.stringify(asyncErr));
+
+      // 6. enumerateClasses filters & streaming stop.
+      const heapClasses = await ark.enumerateClasses('Heap*');
+      assert(heapClasses.some(t => t.name === 'HeapSubEntity') && heapClasses.some(t => t.name === 'HeapFixtureBase'),
+        'Glob enumerateClasses missed Heap* classes');
+      const streamed = [];
+      let streamDone = false;
+      await ark.enumerateClasses({
+        name: /^Heap/,
+        onMatch(t) { streamed.push(t.name); return 'stop'; },
+        onComplete() { streamDone = true; }
+      });
+      assert(streamed.length === 1 && streamDone === true, 'Streaming enumerateClasses stop failed');
+
+      // 7. Subclass choose + exact choose + limit + streaming choose early stop.
+      const Control = await ark.use('HeapFixtureControl');
+      await Control.allocate(3);
+      await Control.allocateSub(2);
+      try {
+        const exactBase = await ark.choose('HeapFixtureBase', { subclasses: false });
+        assert(exactBase.length === 0, 'Exact choose(HeapFixtureBase) should find 0 direct instances');
+
+        const polyBase = await ark.choose('HeapFixtureBase', { subclasses: true });
+        assert(polyBase.length >= 5, 'Subclass choose(HeapFixtureBase) expected >= 5 instances, got ' + polyBase.length);
+        assert(polyBase.some(o => o.$className === 'HeapOnlyEntity') &&
+          polyBase.some(o => o.$className === 'HeapSubEntity'),
+          'Subclass choose did not report runtime subclass names');
+
+        const exactEntity = await ark.choose('HeapOnlyEntity', { subclasses: false });
+        assert(exactEntity.length >= 3 && exactEntity.every(o => o.$className === 'HeapOnlyEntity'),
+          'Exact choose(HeapOnlyEntity) must return only HeapOnlyEntity instances, got ' +
+          JSON.stringify(exactEntity.map(o => o.$className)));
+
+        const exactSub = await ark.choose('HeapSubEntity', { subclasses: false });
+        assert(exactSub.length >= 2 && exactSub.every(o => o.$className === 'HeapSubEntity'),
+          'Exact choose(HeapSubEntity) expected >= 2 HeapSubEntity instances');
+
+        const polyEntity = await ark.choose('HeapOnlyEntity', { subclasses: true });
+        assert(polyEntity.length === exactEntity.length + exactSub.length,
+          `Subclass choose(HeapOnlyEntity) expected ${exactEntity.length + exactSub.length}, got ${polyEntity.length}`);
+
+        const limited = await ark.choose('HeapFixtureBase', { subclasses: true, limit: 2 });
+        assert(limited.length === 2, 'Limited choose expected 2, got ' + limited.length);
+
+        const visited = [];
+        let chooseDone = false;
+        await ark.choose('HeapOnlyEntity', {
+          subclasses: false,
+          onMatch(obj) {
+            visited.push(obj.$id);
+            if (visited.length === 2) return 'stop';
+          },
+          onComplete() { chooseDone = true; }
+        });
+        assert(visited.length === 2 && chooseDone === true, 'Streaming choose with stop failed');
+      } finally {
+        await Control.clearSub();
+      }
+
+      return { collisionFree: true, superVerified: true, richTypes: true, bytes96KiB: true, string128KiB: true,
+        businessError: true, subclassChoose: true };
+    });
+
+    // After ArkTS.perform exits, ONLY retainedSub should remain live!
+    assert(await retainedSub.describe() === 'sub:hero', 'Retained handle did not survive perform()');
+    const afterPerformCaps = await ArkTS.capabilities();
+    assert(afterPerformCaps.liveObjectHandles === 1,
+      'Expected exactly 1 retained liveObjectHandle after perform(), got ' + afterPerformCaps.liveObjectHandles);
+    await retainedSub.$release();
+    const cleanCaps = await ArkTS.capabilities();
+    assert(cleanCaps.liveObjectHandles === 0,
+      'Expected 0 liveObjectHandles after releasing retained handle, got ' + cleanCaps.liveObjectHandles);
+
+    // 8. Verify Script.bindWeak auto-GC cleanup when an unscoped handle is dropped.
+    let weakAutoReleased = false;
+    if (typeof gc === 'function') {
+      await (async () => {
+        const g = await ArkTS.global();
+        assert(g.$id > 0, 'Expected valid global handle');
+      })();
+      gc();
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if ((await ArkTS.capabilities()).liveObjectHandles === 0) {
+          weakAutoReleased = true;
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert(weakAutoReleased, 'Dropped handle was not auto-reaped by Script.bindWeak after gc()');
+    }
+
+    return { ...performSummary, performScopedCleanup: true, retainedSurvived: true, weakAutoReleased };
+  } finally {
+    ArkTS.close();
   }
 };

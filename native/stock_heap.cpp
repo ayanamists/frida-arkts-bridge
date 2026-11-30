@@ -3,6 +3,7 @@
 #if defined(__aarch64__) && defined(__OHOS__)
 #include "compat/ark_runtime.h"
 
+#include <algorithm>
 #include <functional>
 #include <vector>
 
@@ -52,7 +53,8 @@ bool HasStockHeapQuery() {
   return ark_compat::ResolveLegacyHeapRuntime() != nullptr;
 }
 
-StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limit, napi_value &matches) {
+StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limit, bool includeSubclasses,
+    bool capOnly, napi_value &matches) {
   const auto *resolved = ark_compat::ResolveLegacyHeapRuntime();
   if (prototype == nullptr || resolved == nullptr) return StockHeapResult::Unavailable;
   const auto &runtime = *resolved;
@@ -67,20 +69,40 @@ StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limi
     return StockHeapResult::Unavailable;
 
   std::vector<Address> handles;
-  handles.reserve(limit);
+  handles.reserve(std::min<uint32_t>(limit, 256));
   bool overflow = false;
+  bool capped = false;
   Address wantedPrototype = 0;
   const Visitor visit = [&](void *object) {
-    if (overflow) return;
+    if (overflow || capped) return;
     const Address address = reinterpret_cast<Address>(object);
     const Address klass = HClass(address, abi);
     if (klass == 0) return;
     const auto flags = Load<uint32_t>(klass, abi.classFlags);
     const uint8_t type = flags & 0xff;
-    if (type < abi.firstJsObject || type >= abi.jsProxy || (flags & abi.classPrototype) == abi.classPrototype ||
-        Load<Address>(klass, abi.prototype) != wantedPrototype) return;
+    if (type < abi.firstJsObject || type >= abi.jsProxy || (flags & abi.classPrototype) == abi.classPrototype) return;
+    Address proto = Load<Address>(klass, abi.prototype);
+    if (!includeSubclasses) {
+      if (proto != wantedPrototype) return;
+    } else {
+      bool matched = false;
+      for (uint32_t depth = 0; depth < 32 && proto != 0 && (proto & abi.nonHeapObjectTag) == 0; depth++) {
+        if (proto == wantedPrototype) {
+          matched = true;
+          break;
+        }
+        const Address protoClass = HClass(proto, abi);
+        if (protoClass == 0) break;
+        const auto protoFlags = Load<uint32_t>(protoClass, abi.classFlags);
+        const uint8_t protoType = protoFlags & 0xff;
+        if (protoType < abi.firstJsObject || protoType >= abi.jsProxy) break;
+        proto = Load<Address>(protoClass, abi.prototype);
+      }
+      if (!matched) return;
+    }
     if (handles.size() == limit) {
-      overflow = true;
+      if (capOnly) capped = true;
+      else overflow = true;
       return;
     }
     handles.push_back(runtime.newHandle(thread, address));
@@ -102,7 +124,7 @@ StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limi
     if (wantedClass == 0 || (Load<uint32_t>(wantedClass, abi.classFlags) & abi.classPrototype) != abi.classPrototype)
       return StockHeapResult::InvalidPrototype;
 
-    for (size_t i = 0; i < abi.spaceCount && !overflow; i++) {
+    for (size_t i = 0; i < abi.spaceCount && !overflow && !capped; i++) {
       const auto &space = abi.spaces[i];
       runtime.Entry<WalkSpace>(space.walk)(Load<void *>(heap, space.slot), visit);
     }
@@ -119,7 +141,7 @@ StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limi
 
 #else
 bool HasStockHeapQuery() { return false; }
-StockHeapResult QueryStockHeap(napi_env, napi_value, uint32_t, napi_value &) {
+StockHeapResult QueryStockHeap(napi_env, napi_value, uint32_t, bool, bool, napi_value &) {
   return StockHeapResult::Unavailable;
 }
 #endif

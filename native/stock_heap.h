@@ -11,4 +11,5 @@ enum class StockHeapResult {
 };
 
 bool HasStockHeapQuery();
-StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limit, napi_value &matches);
+StockHeapResult QueryStockHeap(napi_env env, napi_value prototype, uint32_t limit, bool includeSubclasses,
+    bool capOnly, napi_value &matches);

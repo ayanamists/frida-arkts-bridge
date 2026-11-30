@@ -1,12 +1,86 @@
 /* A separate bridge layer: QuickJS -> precompiled C ABI -> ArkTS's NAPI thread. */
 (function () {
   'use strict';
+
+  const VERSION = '0.3.0';
+  const MAX_RESPONSE_BYTES = 4 * 1024 * 1024 + 1;
+  const BINARY_CHUNK_BYTES = 1024 * 1024;
+  const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const BASE64_DECODE = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i++) BASE64_DECODE[BASE64_ALPHABET.charCodeAt(i)] = i;
+
   class BridgeError extends Error {
-    constructor(code, message) {
+    constructor(code, message, detail) {
       super(message);
       this.name = 'ArkTSBridgeError';
       this.code = code;
+      if (detail && typeof detail === 'object') {
+        if (detail.arktsName !== undefined) this.arktsName = detail.arktsName;
+        if (detail.arktsCode !== undefined) this.arktsCode = detail.arktsCode;
+        if (detail.arktsStack !== undefined) this.arktsStack = detail.arktsStack;
+      }
     }
+  }
+
+  function encodeBase64(bytes) {
+    let out = '';
+    const len = bytes.length;
+    for (let i = 0; i < len; i += 3) {
+      const a = bytes[i];
+      const b = i + 1 < len ? bytes[i + 1] : 0;
+      const c = i + 2 < len ? bytes[i + 2] : 0;
+      const triple = (a << 16) | (b << 8) | c;
+      out += BASE64_ALPHABET[(triple >> 18) & 63];
+      out += BASE64_ALPHABET[(triple >> 12) & 63];
+      out += i + 1 < len ? BASE64_ALPHABET[(triple >> 6) & 63] : '=';
+      out += i + 2 < len ? BASE64_ALPHABET[triple & 63] : '=';
+    }
+    return out;
+  }
+
+  function decodeBase64(input) {
+    if (typeof input !== 'string' || input.length % 4 !== 0)
+      throw new BridgeError('PROTOCOL_ERROR', 'Invalid Base64 length');
+    if (input.length === 0) return new Uint8Array(0);
+    let pad = 0;
+    if (input.endsWith('==')) pad = 2;
+    else if (input.endsWith('=')) pad = 1;
+    const out = new Uint8Array((input.length / 4) * 3 - pad);
+    let pos = 0;
+    for (let i = 0; i < input.length; i += 4) {
+      const ca = input.charCodeAt(i);
+      const cb = input.charCodeAt(i + 1);
+      const cc = input.charCodeAt(i + 2);
+      const cd = input.charCodeAt(i + 3);
+      const pad2 = cc === 61;
+      const pad3 = cd === 61;
+      const a = ca < 128 ? BASE64_DECODE[ca] : -1;
+      const b = cb < 128 ? BASE64_DECODE[cb] : -1;
+      const c = pad2 ? 0 : (cc < 128 ? BASE64_DECODE[cc] : -1);
+      const d = pad3 ? 0 : (cd < 128 ? BASE64_DECODE[cd] : -1);
+      if (a < 0 || b < 0 || c < 0 || d < 0 || (pad2 && !pad3) || ((pad2 || pad3) && i + 4 !== input.length))
+        throw new BridgeError('PROTOCOL_ERROR', 'Invalid Base64 payload');
+      const triple = (a << 18) | (b << 12) | (c << 6) | d;
+      out[pos++] = (triple >> 16) & 0xff;
+      if (!pad2) out[pos++] = (triple >> 8) & 0xff;
+      if (!pad3) out[pos++] = triple & 0xff;
+    }
+    return out;
+  }
+
+  function objectTag(value) {
+    return Object.prototype.toString.call(value);
+  }
+
+  function binaryDescriptor(value) {
+    const tag = objectTag(value);
+    if (tag === '[object ArrayBuffer]')
+      return { view: 'ArrayBuffer', bytes: new Uint8Array(value) };
+    if (ArrayBuffer.isView(value)) {
+      const view = tag === '[object DataView]' ? 'DataView' : tag.slice(8, -1);
+      if (view) return { view, bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength) };
+    }
+    return null;
   }
 
   function normalizeTypeSelector(selector) {
@@ -28,95 +102,453 @@
       throw new BridgeError('ARGUMENT_MISMATCH', 'Type selector file must be a non-empty string');
     return { name, module, file };
   }
-  class LiveObject {
-    constructor(bridge, id) {
-      this._bridge = bridge;
-      this._id = id;
+
+  function normalizeChooseOptions(options) {
+    if (options === undefined) return {};
+    if (options === null || typeof options !== 'object' || Array.isArray(options))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a choose options/callbacks object');
+    for (const key of Object.keys(options)) {
+      if (!['subclasses', 'limit', 'onMatch', 'onComplete'].includes(key))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown choose option: ' + key);
     }
-    inspect() {
-      return this._bridge._request({ operation: 'heap.object.inspect', object: this._id });
-    }
-    discoverMethods() {
-      return this._bridge._request({ operation: 'heap.object.discover', object: this._id });
-    }
-    async invoke(method, args = [], options = {}) {
-      if (typeof method !== 'string' || options === null || typeof options !== 'object' ||
-          (options.await !== undefined && typeof options.await !== 'boolean'))
-        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a method name and an optional boolean await setting');
-      return this._bridge._call('heap.object.invoke', args, {
-        method, object: this._id, awaitResult: options.await
-      });
-    }
-    async get(name) {
-      return this._bridge._valueRequest({
-        operation: 'heap.object.get', object: this._id, property: propertyName(name)
-      });
-    }
-    async set(name, value) {
-      return this._bridge._request({
-        operation: 'heap.object.set', object: this._id, property: propertyName(name),
-        value: this._bridge._encode(value)
-      });
-    }
-    async sameObject(other) {
-      return this._bridge._request({
-        operation: 'heap.object.same', object: this._id, other: this._bridge._objectId(other)
-      });
-    }
-    release() {
-      return this._bridge._request({ operation: 'heap.object.release', object: this._id });
-    }
+    if (options.subclasses !== undefined && typeof options.subclasses !== 'boolean')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'choose subclasses option must be a boolean');
+    if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 16384))
+      throw new BridgeError('ARGUMENT_MISMATCH', 'choose limit must be an integer between 1 and 16384');
+    if (options.onMatch !== undefined && typeof options.onMatch !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'choose onMatch must be a function');
+    if (options.onComplete !== undefined && typeof options.onComplete !== 'function')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'choose onComplete must be a function');
+    if (options.onComplete !== undefined && options.onMatch === undefined)
+      throw new BridgeError('ARGUMENT_MISMATCH', 'choose onComplete requires onMatch');
+    return options;
   }
-  class LiveArray extends LiveObject {
-    async items(offset = 0, limit = 256) {
-      if (!Number.isInteger(offset) || offset < 0 || offset > 0xffffffff ||
-          !Number.isInteger(limit) || limit < 0 || limit > 256)
-        throw new BridgeError('ARGUMENT_MISMATCH', 'Invalid array slice');
-      const items = await this._bridge._request({ operation: 'heap.object.items', object: this._id, offset, limit });
-      if (!Array.isArray(items)) throw new BridgeError('PROTOCOL_ERROR', 'Expected array items');
-      return items.map(value => this._bridge._decode(value));
-    }
+
+  function matchPattern(value, pattern) {
+    if (pattern === undefined) return true;
+    if (pattern instanceof RegExp || objectTag(pattern) === '[object RegExp]') return pattern.test(value);
+    if (typeof pattern !== 'string')
+      throw new BridgeError('ARGUMENT_MISMATCH', 'Filter pattern must be a string or RegExp');
+    if (!pattern.includes('*') && !pattern.includes('?')) return value === pattern;
+    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+    return new RegExp('^' + escaped + '$').test(value);
   }
-  class LiveFunction extends LiveObject {
-    call(...args) {
-      return this._bridge._call('heap.object.call', args, { object: this._id });
-    }
-    create(...args) {
-      return this._bridge._call('heap.object.construct', args, { object: this._id });
-    }
-  }
-  class LivePromise extends LiveObject {
-    wait() {
-      return this._bridge._valueRequest({ operation: 'heap.object.wait', object: this._id });
-    }
-  }
-  class ScriptCallback {
-    constructor(bridge, id) {
-      this._bridge = bridge;
-      this._id = id;
-    }
-    release() {
-      return this._bridge._releaseCallback(this._id);
-    }
-  }
+
   function propertyName(name) {
     if (typeof name === 'string') return name;
     if (Number.isInteger(name) && name >= 0 && name < 0xffffffff) return String(name);
     throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a property name or array index');
   }
-  const liveObjectHandler = {
+
+  function findExport(module, name) {
+    if (typeof module.findExportByName === 'function') return module.findExportByName(name);
+    try {
+      const address = module.getExportByName(name);
+      return address || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  class HandleScope {
+    constructor(bridge) {
+      this._bridge = bridge;
+      this._handles = new Set();
+      this._callbacks = new Set();
+      this._disposed = false;
+    }
+    trackHandle(handle) {
+      if (!this._disposed && !handle._released) {
+        this._handles.add(handle);
+        handle._scope = this;
+      }
+    }
+    untrackHandle(handle) {
+      this._handles.delete(handle);
+      if (handle._scope === this) handle._scope = null;
+    }
+    trackCallback(cb) {
+      if (!this._disposed && !cb._released) {
+        this._callbacks.add(cb);
+        cb._scope = this;
+      }
+    }
+    untrackCallback(cb) {
+      this._callbacks.delete(cb);
+      if (cb._scope === this) cb._scope = null;
+    }
+    async dispose() {
+      if (this._disposed) return;
+      this._disposed = true;
+      const callbacks = Array.from(this._callbacks);
+      this._callbacks.clear();
+      const ids = [];
+      for (const handle of this._handles) {
+        handle._scope = null;
+        if (!handle._released) {
+          handle._markReleasedLocally();
+          ids.push(handle._id);
+        }
+      }
+      this._handles.clear();
+      for (const cb of callbacks) {
+        cb._scope = null;
+        if (!cb._released && !this._bridge._closed) {
+          try { await cb.release(); } catch (_) { /* session or callback already closed */ }
+        }
+      }
+      if (ids.length > 0 && !this._bridge._closed) {
+        try {
+          await this._bridge._releaseMany(ids);
+        } catch (_) {
+          // Session may have closed concurrently.
+        }
+      }
+    }
+  }
+
+  const superProxyHandler = {
     get(handle, name, receiver) {
-      // Promise adoption and JSON serialization probe these names implicitly.
-      if (typeof name !== 'string' || name === 'then' || name === 'toJSON' || Reflect.has(handle, name))
+      if (typeof name !== 'string' || name === 'then' || name === 'toJSON')
         return Reflect.get(handle, name, receiver);
-      return (...args) => handle.invoke(name, args);
+      return (...args) => handle.$invokeSuper(name, args);
     }
   };
-  function liveObject(bridge, id, kind = 'object') {
-    const wrappers = { array: LiveArray, function: LiveFunction, promise: LivePromise, object: LiveObject };
-    const Wrapper = wrappers[kind];
-    return new Proxy(new Wrapper(bridge, id), liveObjectHandler);
+
+  class LiveObject {
+    constructor(bridge, id, kind = 'object', className = 'Object', scope = null) {
+      this._bridge = bridge;
+      this._id = id;
+      this._kind = kind;
+      this._className = className;
+      this._scope = null;
+      this._weak = null;
+      this._handleState = null;
+      this._released = false;
+      this._superProxy = null;
+      if (scope !== null && !scope._disposed) scope.trackHandle(this);
+    }
+    get $id() { return this._id; }
+    get $kind() { return this._kind; }
+    get $className() { return this._className; }
+    get $super() {
+      if (this._superProxy === null) this._superProxy = new Proxy(this, superProxyHandler);
+      return this._superProxy;
+    }
+    get [Symbol.toStringTag]() { return 'ArkTSLiveObject'; }
+    toString() {
+      return `[ArkTS ${this._className}#${this._id}]`;
+    }
+    _activeScope() {
+      return this._scope !== null && !this._scope._disposed ? this._scope : this._bridge._ambientScope();
+    }
+    _markReleasedLocally() {
+      if (this._released) return;
+      this._released = true;
+      if (this._handleState !== null) this._handleState.released = true;
+      if (this._scope !== null) this._scope.untrackHandle(this);
+      if (this._weak !== null) {
+        try { Script.unbindWeak(this._weak); } catch (_) {}
+        this._weak = null;
+      }
+    }
+    $retain() {
+      if (this._scope !== null) this._scope.untrackHandle(this);
+      return this;
+    }
+    $inspect(options = {}) {
+      if (options === null || typeof options !== 'object' || Array.isArray(options))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected an inspect options object');
+      const request = { operation: 'heap.object.inspect', object: this._id };
+      for (const key of Object.keys(options)) {
+        if (!['ownOnly', 'offset', 'limit', 'maxStringBytes', 'maxDepth'].includes(key))
+          throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown inspect option: ' + key);
+      }
+      if (options.ownOnly !== undefined) {
+        if (typeof options.ownOnly !== 'boolean') throw new BridgeError('ARGUMENT_MISMATCH', 'ownOnly must be a boolean');
+        request.ownOnly = options.ownOnly;
+      }
+      for (const key of ['offset', 'limit', 'maxStringBytes', 'maxDepth']) {
+        if (options[key] !== undefined) {
+          if (!Number.isInteger(options[key]) || options[key] < 0)
+            throw new BridgeError('ARGUMENT_MISMATCH', key + ' must be a non-negative integer');
+          request[key] = options[key];
+        }
+      }
+      return this._bridge._request(request);
+    }
+    $dump(options = {}) {
+      if (options === null || typeof options !== 'object' || Array.isArray(options))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a dump options object');
+      const request = { operation: 'heap.object.dump', object: this._id };
+      for (const key of Object.keys(options)) {
+        if (!['depth', 'maxKeys', 'maxItems', 'maxStringBytes'].includes(key))
+          throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown dump option: ' + key);
+        if (options[key] !== undefined) {
+          if (!Number.isInteger(options[key]) || options[key] < 0)
+            throw new BridgeError('ARGUMENT_MISMATCH', key + ' must be a non-negative integer');
+          request[key] = options[key];
+        }
+      }
+      return this._bridge._request(request);
+    }
+    $discoverMethods() {
+      return this._bridge._request({ operation: 'heap.object.discover', object: this._id });
+    }
+    async $invoke(method, args = [], options = {}) {
+      if (typeof method !== 'string' || options === null || typeof options !== 'object' ||
+          (options.await !== undefined && typeof options.await !== 'boolean'))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a method name and an optional boolean await setting');
+      return this._bridge._call('heap.object.invoke', args, {
+        method, object: this._id, awaitResult: options.await
+      }, this._activeScope());
+    }
+    async $invokeSuper(method, args = [], options = {}) {
+      if (typeof method !== 'string' || options === null || typeof options !== 'object' ||
+          (options.await !== undefined && typeof options.await !== 'boolean') ||
+          (options.depth !== undefined && (!Number.isInteger(options.depth) || options.depth < 1 || options.depth > 32)))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a superclass method name and valid options');
+      const fields = { method, object: this._id, awaitResult: options.await };
+      if (options.depth !== undefined) fields.depth = options.depth;
+      return this._bridge._call('heap.object.invokeSuper', args, fields, this._activeScope());
+    }
+    async $get(name) {
+      return this._bridge._valueRequest({
+        operation: 'heap.object.get', object: this._id, property: propertyName(name)
+      }, this._activeScope());
+    }
+    async $set(name, value) {
+      return this._bridge._request({
+        operation: 'heap.object.set', object: this._id, property: propertyName(name),
+        value: this._bridge._encode(value)
+      });
+    }
+    async $has(name, options = {}) {
+      if (options === null || typeof options !== 'object' ||
+          (options.ownOnly !== undefined && typeof options.ownOnly !== 'boolean'))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected optional { ownOnly?: boolean }');
+      const request = { operation: 'heap.object.has', object: this._id, property: propertyName(name) };
+      if (options.ownOnly !== undefined) request.ownOnly = options.ownOnly;
+      return this._bridge._request(request);
+    }
+    async $delete(name) {
+      return this._bridge._request({
+        operation: 'heap.object.delete', object: this._id, property: propertyName(name)
+      });
+    }
+    async $keys(options = {}) {
+      if (options === null || typeof options !== 'object' ||
+          (options.enumerableOnly !== undefined && typeof options.enumerableOnly !== 'boolean'))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected optional { enumerableOnly?: boolean }');
+      const request = { operation: 'heap.object.keys', object: this._id };
+      if (options.enumerableOnly !== undefined) request.enumerableOnly = options.enumerableOnly;
+      return this._bridge._request(request);
+    }
+    async $sameObject(other) {
+      return this._bridge._request({
+        operation: 'heap.object.same', object: this._id, other: this._bridge._objectId(other)
+      });
+    }
+    $equals(other) { return this.$sameObject(other); }
+    async $instanceOf(target) {
+      if (target instanceof LiveObject) {
+        return this._bridge._request({
+          operation: 'heap.object.instanceOf', object: this._id, other: this._bridge._objectId(target)
+        });
+      }
+      return this._bridge._request({
+        operation: 'heap.object.instanceOf', object: this._id, selector: normalizeTypeSelector(target)
+      });
+    }
+    $toString() {
+      return this._bridge._request({ operation: 'heap.object.toString', object: this._id });
+    }
+    async $bytes(offset = 0, length) {
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0xffffffff)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Invalid byte offset');
+      if (length !== undefined && (!Number.isInteger(length) || length < 0 || length > 0xffffffff))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Invalid byte length');
+      const firstRequest = { operation: 'heap.object.bytes', object: this._id, offset };
+      if (length !== undefined) firstRequest.length = Math.min(length, BINARY_CHUNK_BYTES);
+      const first = await this._bridge._request(firstRequest);
+      const total = length === undefined ? Math.max(0, first.byteLength - offset) : Math.min(length, Math.max(0, first.byteLength - offset));
+      const firstBytes = decodeBase64(first.base64);
+      if (firstBytes.length >= total) return firstBytes.subarray(0, total);
+      const result = new Uint8Array(total);
+      result.set(firstBytes, 0);
+      let cursor = firstBytes.length;
+      while (cursor < total) {
+        const chunkLen = Math.min(BINARY_CHUNK_BYTES, total - cursor);
+        const chunk = await this._bridge._request({
+          operation: 'heap.object.bytes', object: this._id, offset: offset + cursor, length: chunkLen
+        });
+        const decoded = decodeBase64(chunk.base64);
+        if (decoded.length === 0) break;
+        result.set(decoded, cursor);
+        cursor += decoded.length;
+      }
+      return result;
+    }
+    async $writeBytes(data, offset = 0) {
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0xffffffff)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Invalid byte offset');
+      const desc = binaryDescriptor(data);
+      if (desc === null) throw new BridgeError('ARGUMENT_MISMATCH', 'Expected an ArrayBuffer, TypedArray, or DataView');
+      const bytes = desc.bytes;
+      let written = 0;
+      if (bytes.length === 0) {
+        return this._bridge._request({
+          operation: 'heap.object.writeBytes', object: this._id, offset, base64: ''
+        });
+      }
+      while (written < bytes.length) {
+        const slice = bytes.subarray(written, Math.min(bytes.length, written + BINARY_CHUNK_BYTES));
+        written += await this._bridge._request({
+          operation: 'heap.object.writeBytes', object: this._id, offset: offset + written, base64: encodeBase64(slice)
+        });
+      }
+      return written;
+    }
+    async $release() {
+      this._markReleasedLocally();
+      return this._bridge._request({ operation: 'heap.object.release', object: this._id });
+    }
   }
+  if (typeof Symbol.asyncDispose === 'symbol') {
+    LiveObject.prototype[Symbol.asyncDispose] = function () { return this.$release(); };
+  }
+
+  class LiveArray extends LiveObject {
+    async $items(offset = 0, limit = 1024) {
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0xffffffff ||
+          !Number.isInteger(limit) || limit < 0 || limit > 4096)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Invalid array slice');
+      const items = await this._bridge._request({ operation: 'heap.object.items', object: this._id, offset, limit });
+      if (!Array.isArray(items)) throw new BridgeError('PROTOCOL_ERROR', 'Expected array items');
+      const scope = this._activeScope();
+      return items.map(value => this._bridge._decode(value, scope));
+    }
+  }
+
+  class LiveFunction extends LiveObject {
+    $call(...args) {
+      return this._bridge._call('heap.object.call', args, { object: this._id }, this._activeScope());
+    }
+    $apply(thisArg, args = [], options = {}) {
+      if (options === null || typeof options !== 'object' ||
+          (options.await !== undefined && typeof options.await !== 'boolean'))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected optional { await?: boolean }');
+      const fields = { object: this._id, awaitResult: options.await };
+      if (thisArg !== undefined) fields.thisArg = this._bridge._encode(thisArg);
+      return this._bridge._call('heap.object.call', args, fields, this._activeScope());
+    }
+    $new(...args) {
+      return this._bridge._call('heap.object.construct', args, { object: this._id }, this._activeScope());
+    }
+    $create(...args) {
+      return this.$new(...args);
+    }
+  }
+
+  class LivePromise extends LiveObject {
+    $wait() {
+      return this._bridge._valueRequest({ operation: 'heap.object.wait', object: this._id }, this._activeScope());
+    }
+  }
+
+  class LiveBytes extends LiveObject {
+    constructor(bridge, id, className, byteLength, scope) {
+      super(bridge, id, 'bytes', className, scope);
+      this._byteLength = byteLength;
+    }
+    get $byteLength() { return this._byteLength; }
+    toString() {
+      return `[ArkTS ${this._className}(${this._byteLength})#${this._id}]`;
+    }
+  }
+
+  class ScriptCallback {
+    constructor(bridge, id, scope = null) {
+      this._bridge = bridge;
+      this._id = id;
+      this._scope = null;
+      this._released = false;
+      if (scope !== null && !scope._disposed) scope.trackCallback(this);
+    }
+    $retain() {
+      if (this._scope !== null) this._scope.untrackCallback(this);
+      return this;
+    }
+    release() {
+      this._released = true;
+      if (this._scope !== null) this._scope.untrackCallback(this);
+      return this._bridge._releaseCallback(this._id);
+    }
+    $release() { return this.release(); }
+  }
+
+  const liveTargets = new WeakMap();
+
+  function unwrapLive(value) {
+    if (value !== null && typeof value === 'object') {
+      const target = liveTargets.get(value);
+      if (target !== undefined) return target;
+    }
+    return value instanceof LiveObject ? value : null;
+  }
+
+  const liveObjectHandler = {
+    get(handle, name, receiver) {
+      // Promise adoption, JSON serialization, and Symbol probes stay local.
+      if (typeof name !== 'string' || name === 'then' || name === 'toJSON') {
+        const prop = Reflect.get(handle, name, handle);
+        return typeof prop === 'function' ? prop.bind(handle) : prop;
+      }
+      if (name === '$retain') {
+        return () => {
+          handle.$retain();
+          return receiver;
+        };
+      }
+      if (name === 'toString' || (name.startsWith('$') && Reflect.has(handle, name))) {
+        const prop = Reflect.get(handle, name, handle);
+        return typeof prop === 'function' ? prop.bind(handle) : prop;
+      }
+      return (...args) => handle.$invoke(name, args);
+    }
+  };
+
+  function liveObject(bridge, id, kind = 'object', className, byteLength, scope = null) {
+    const defaultClass = kind === 'array' ? 'Array'
+      : kind === 'function' ? 'Function'
+      : kind === 'promise' ? 'Promise'
+      : kind === 'bytes' ? 'Uint8Array'
+      : 'Object';
+    const resolvedClass = typeof className === 'string' && className.length > 0 ? className : defaultClass;
+    let instance;
+    if (kind === 'array') instance = new LiveArray(bridge, id, kind, resolvedClass, scope);
+    else if (kind === 'function') instance = new LiveFunction(bridge, id, kind, resolvedClass, scope);
+    else if (kind === 'promise') instance = new LivePromise(bridge, id, kind, resolvedClass, scope);
+    else if (kind === 'bytes') instance = new LiveBytes(bridge, id, resolvedClass, byteLength ?? 0, scope);
+    else instance = new LiveObject(bridge, id, 'object', resolvedClass, scope);
+    const proxy = new Proxy(instance, liveObjectHandler);
+    liveTargets.set(proxy, instance);
+    const stateRef = bridge._state;
+    const handleState = { released: false };
+    instance._handleState = handleState;
+    const releaseObj = bridge._abi.releaseObject;
+    const session = bridge._session;
+    if (releaseObj !== null) {
+      instance._weak = Script.bindWeak(proxy, () => {
+        if (!stateRef.closed && !handleState.released) {
+          handleState.released = true;
+          releaseObj(session, id);
+        }
+      });
+    }
+    return proxy;
+  }
+
   class HeapSnapshot {
     constructor(metadata, data) {
       const fail = message => { throw new BridgeError('SNAPSHOT_FORMAT', message); };
@@ -251,41 +683,116 @@
       return result;
     }
   }
+
+  class ScopedFacade {
+    constructor(bridge, scope) {
+      this._bridge = bridge;
+      this._scope = scope;
+    }
+    get lastExecution() { return this._bridge.lastExecution; }
+    capabilities() { return this._bridge.capabilities(); }
+    enumerateMethods() { return this._bridge.enumerateMethods(); }
+    enumerateRoots() { return this._bridge.enumerateRoots(); }
+    discoverMethods(root) { return this._bridge.discoverMethods(root); }
+    invokeDiscovered(method, args = []) { return this._bridge._invokeDiscovered(method, args, this._scope); }
+    releaseDiscovered(method) { return this._bridge.releaseDiscovered(method); }
+    invoke(method, args = []) { return this._bridge.invoke(method, args); }
+    captureHeapSnapshot() { return this._bridge.captureHeapSnapshot(); }
+    readHeapChunk(snapshot, offset) { return this._bridge.readHeapChunk(snapshot, offset); }
+    releaseHeapSnapshot(snapshot) { return this._bridge.releaseHeapSnapshot(snapshot); }
+    loadHeapSnapshot(metadata) { return this._bridge.loadHeapSnapshot(metadata); }
+    takeHeapSnapshot() { return this._bridge.takeHeapSnapshot(); }
+    enumerateClasses(filter) { return this._bridge.enumerateClasses(filter); }
+    enumerateTypes(filter) { return this._bridge.enumerateTypes(filter); }
+    use(selector) { return this._bridge._use(selector, this._scope); }
+    choose(selector, options) { return this._bridge._choose(selector, options, this._scope); }
+    global() { return this._bridge._global(this._scope); }
+    callback(handler) { return this._bridge._callback(handler, this._scope); }
+    retain(object) { return this._bridge.retain(object); }
+    perform(fn) { return this._bridge.perform(fn); }
+  }
+
   class Connection {
     constructor(options = {}) {
       if (Process.codeSigningPolicy !== 'required')
         throw new BridgeError('POLICY_MISMATCH', 'This bridge requires code_signing=required');
       const module = Process.getModuleByName(options.module || 'libarktsbridge.so');
       const bind = (name, result, args) => new NativeFunction(module.getExportByName('frida_arkts_bridge_' + name), result, args);
+      const bindOptional = (name, result, args) => {
+        const address = findExport(module, 'frida_arkts_bridge_' + name);
+        return address !== null ? new NativeFunction(address, result, args) : null;
+      };
       this._abi = {
         open: bind('open', 'uint32', []),
         submit: bind('submit', 'uint32', ['uint32', 'pointer']),
         read: bind('read', 'int32', ['uint32', 'uint32', 'pointer', 'uint32']),
         release: bind('release', 'uint32', ['uint32', 'uint32']),
-        close: bind('close', 'uint32', ['uint32'])
+        close: bind('close', 'uint32', ['uint32']),
+        pendingCallbacks: bindOptional('pending_callbacks', 'uint32', ['uint32']),
+        releaseObject: bindOptional('release_object', 'uint32', ['uint32', 'uint32'])
       };
       this._session = this._abi.open();
       if (this._session === 0)
-        throw new BridgeError('BRIDGE_UNAVAILABLE', 'Register ArkTS roots before loading Gadget; session limit is 32');
+        throw new BridgeError('BRIDGE_UNAVAILABLE', 'Initialize ArkTS bridge before loading Gadget; session limit is 64');
       this._closed = false;
+      this._state = { closed: false };
       this._pending = new Map();
+      this._pollTimer = null;
+      this._pollDelay = 1;
       this._callbacks = new Map();
       this._nextCallback = 1;
       this._callbackTimer = null;
       this._pollingCallbacks = false;
       this._timeout = options.timeout || 5000;
+      this._activePerformCount = 0;
+      this._currentAmbientScope = null;
       this._token = {};
-      const close = this._abi.close, session = this._session;
-      this._weak = Script.bindWeak(this._token, () => close(session));
+      const close = this._abi.close, session = this._session, stateRef = this._state;
+      this._weak = Script.bindWeak(this._token, () => {
+        if (!stateRef.closed) {
+          stateRef.closed = true;
+          close(session);
+        }
+      });
       this.lastExecution = null;
+    }
+    _ambientScope() {
+      return this._activePerformCount === 1 && this._currentAmbientScope && !this._currentAmbientScope._disposed
+        ? this._currentAmbientScope : null;
+    }
+    async perform(fn) {
+      if (typeof fn !== 'function')
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected an async or sync function for perform()');
+      const scope = new HandleScope(this);
+      const facade = new ScopedFacade(this, scope);
+      this._activePerformCount++;
+      this._currentAmbientScope = this._activePerformCount === 1 ? scope : null;
+      try {
+        return await fn(facade);
+      } finally {
+        this._activePerformCount--;
+        if (this._activePerformCount === 0) this._currentAmbientScope = null;
+        await scope.dispose();
+      }
+    }
+    retain(object) {
+      if (object instanceof ScriptCallback) {
+        if (object._bridge !== this) throw new BridgeError('CALLBACK_CLOSED', 'Expected a callback from this session');
+        return object.$retain();
+      }
+      this._objectId(object);
+      return object.$retain();
     }
     capabilities() { return this._request({ operation: 'capabilities' }); }
     enumerateMethods() { return this._request({ operation: 'methods' }); }
     enumerateRoots() { return this._request({ operation: 'roots' }); }
     discoverMethods(root) { return this._request({ operation: 'discover', root }); }
-    async invokeDiscovered(method, args = []) {
+    _invokeDiscovered(method, args = [], scope = null) {
       if (typeof method !== 'string') throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a discovered method ID');
-      return this._call('invoke.discovered', args, { method });
+      return this._call('invoke.discovered', args, { method }, scope ?? this._ambientScope());
+    }
+    invokeDiscovered(method, args = []) {
+      return this._invokeDiscovered(method, args, this._ambientScope());
     }
     releaseDiscovered(method) { return this._request({ operation: 'discovery.release', method }); }
     captureHeapSnapshot() { return this._request({ operation: 'heap.capture' }); }
@@ -312,12 +819,107 @@
       } finally { await this.releaseHeapSnapshot(metadata.id); }
     }
     async takeHeapSnapshot() { return this.loadHeapSnapshot(await this.captureHeapSnapshot()); }
-    choose(selector) { return choose(selector, this); }
-    enumerateTypes() { return this._request({ operation: 'heap.types' }); }
-    async use(selector) {
-      return this._valueRequest({ operation: 'heap.type.use', selector: normalizeTypeSelector(selector) });
+    async _choose(selector, options, scope) {
+      const type = normalizeTypeSelector(selector);
+      const opts = normalizeChooseOptions(options);
+      const request = { operation: 'heap.choose', selector: type };
+      if (opts.subclasses !== undefined) request.subclasses = opts.subclasses;
+      if (opts.limit !== undefined) request.limit = opts.limit;
+      const entries = await this._request(request);
+      if (!Array.isArray(entries)) throw new BridgeError('PROTOCOL_ERROR', 'Expected live object handle entries');
+      const effectiveScope = scope ?? this._ambientScope();
+      const handles = entries.map(entry => {
+        if (Number.isInteger(entry) && entry >= 1 && entry <= 0xffffffff)
+          return liveObject(this, entry, 'object', type.name, undefined, effectiveScope);
+        return this._decode(entry, effectiveScope);
+      });
+      if (opts.onMatch === undefined) return handles;
+      let nextUnvisited = 0;
+      try {
+        for (let i = 0; i < handles.length; i++) {
+          nextUnvisited = i + 1;
+          const decision = await opts.onMatch(handles[i]);
+          if (decision === 'stop') break;
+        }
+      } catch (error) {
+        if (nextUnvisited < handles.length)
+          await this._releaseHandlesQuietly(handles.slice(nextUnvisited));
+        throw error;
+      }
+      if (nextUnvisited < handles.length) {
+        await this._releaseHandlesQuietly(handles.slice(nextUnvisited));
+      }
+      if (opts.onComplete !== undefined) await opts.onComplete();
     }
-    async callback(handler) {
+    async _releaseHandlesQuietly(handles) {
+      const ids = [];
+      for (const h of handles) {
+        const target = unwrapLive(h);
+        if (target !== null && !target._released) {
+          target._markReleasedLocally();
+          ids.push(target._id);
+        }
+      }
+      if (ids.length > 0 && !this._closed) {
+        try { await this._releaseMany(ids); } catch (_) {}
+      }
+    }
+    _releaseMany(ids) {
+      return this._request({ operation: 'heap.object.releaseMany', objects: ids });
+    }
+    choose(selector, options) { return this._choose(selector, options, this._ambientScope()); }
+    async enumerateClasses(filterOrCallbacks) {
+      let filter;
+      let onMatch;
+      let onComplete;
+      if (filterOrCallbacks !== undefined) {
+        if (typeof filterOrCallbacks === 'string' || objectTag(filterOrCallbacks) === '[object RegExp]') {
+          filter = { name: filterOrCallbacks };
+        } else if (filterOrCallbacks !== null && typeof filterOrCallbacks === 'object' && !Array.isArray(filterOrCallbacks)) {
+          for (const key of Object.keys(filterOrCallbacks)) {
+            if (!['name', 'module', 'file', 'onMatch', 'onComplete'].includes(key))
+              throw new BridgeError('ARGUMENT_MISMATCH', 'Unknown enumerateClasses option: ' + key);
+          }
+          onMatch = filterOrCallbacks.onMatch;
+          onComplete = filterOrCallbacks.onComplete;
+          if (onMatch !== undefined && typeof onMatch !== 'function')
+            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onMatch must be a function');
+          if (onComplete !== undefined && typeof onComplete !== 'function')
+            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete must be a function');
+          if (onComplete !== undefined && onMatch === undefined)
+            throw new BridgeError('ARGUMENT_MISMATCH', 'enumerateClasses onComplete requires onMatch');
+          filter = {
+            name: filterOrCallbacks.name,
+            module: filterOrCallbacks.module,
+            file: filterOrCallbacks.file
+          };
+        } else {
+          throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a pattern, filter object, or callbacks object');
+        }
+      }
+      const types = await this._request({ operation: 'heap.types' });
+      const matched = filter === undefined ? types : types.filter(item =>
+        matchPattern(item.name, filter.name) &&
+        matchPattern(item.module, filter.module) &&
+        matchPattern(item.file, filter.file));
+      if (onMatch === undefined) return matched;
+      for (const item of matched) {
+        if (await onMatch(item) === 'stop') break;
+      }
+      if (onComplete !== undefined) await onComplete();
+    }
+    enumerateTypes(filterOrCallbacks) { return this.enumerateClasses(filterOrCallbacks); }
+    _use(selector, scope) {
+      return this._valueRequest({
+        operation: 'heap.type.use', selector: normalizeTypeSelector(selector)
+      }, scope ?? this._ambientScope());
+    }
+    use(selector) { return this._use(selector, this._ambientScope()); }
+    _global(scope) {
+      return this._valueRequest({ operation: 'global.get' }, scope ?? this._ambientScope());
+    }
+    global() { return this._global(this._ambientScope()); }
+    async _callback(handler, scope) {
       if (typeof handler !== 'function')
         throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a Gadget callback function');
       if (this._nextCallback > 0xffffffff)
@@ -326,9 +928,10 @@
       await this._request({ operation: 'callback.register', id });
       if (this._closed) throw new BridgeError('SESSION_CLOSED', 'Bridge session closed');
       this._callbacks.set(id, handler);
-      if (this._callbackTimer === null) this._callbackTimer = setInterval(() => this._pollCallbacks(), 10);
-      return new ScriptCallback(this, id);
+      if (this._callbackTimer === null) this._callbackTimer = setInterval(() => this._pollCallbacks(), 5);
+      return new ScriptCallback(this, id, scope ?? this._ambientScope());
     }
+    callback(handler) { return this._callback(handler, this._ambientScope()); }
     async _releaseCallback(id) {
       const released = await this._request({ operation: 'callback.release', id });
       this._callbacks.delete(id);
@@ -341,11 +944,16 @@
       this._callbacks.clear();
     }
     async _pollCallbacks() {
-      if (this._pollingCallbacks) return;
+      if (this._pollingCallbacks || this._closed) return;
+      if (this._abi.pendingCallbacks !== null && this._abi.pendingCallbacks(this._session) === 0) return;
       this._pollingCallbacks = true;
       try {
-        const event = await this._request({ operation: 'callback.take' });
-        if (event !== null) this._runCallback(event);
+        while (!this._closed) {
+          if (this._abi.pendingCallbacks !== null && this._abi.pendingCallbacks(this._session) === 0) break;
+          const event = await this._request({ operation: 'callback.take' });
+          if (event === null) break;
+          this._runCallback(event);
+        }
       } catch (_) {
         // Closing the session or failing to read a ticket is handled on the ArkTS side.
       } finally {
@@ -355,9 +963,9 @@
     async _runCallback(event) {
       try {
         const handler = this._callbacks.get(event.callback);
-        const args = event.arguments.map(value => this._decode(value));
+        const args = event.arguments.map(value => this._decode(value, null));
         if (handler === undefined) {
-          await Promise.allSettled(args.filter(value => value instanceof LiveObject).map(value => value.release()));
+          await this._releaseHandlesQuietly(args.filter(value => value instanceof LiveObject));
           throw new BridgeError('CALLBACK_CLOSED', 'Gadget callback was released');
         }
         const value = await handler(...args);
@@ -386,22 +994,42 @@
       return this._request({ operation, method, arguments: args, ...fields });
     }
     _objectId(value) {
-      if (!(value instanceof LiveObject) || value._bridge !== this)
+      const target = unwrapLive(value);
+      if (target === null || target._bridge !== this)
         throw new BridgeError('OBJECT_HANDLE_INVALID', 'Expected a live object from this session');
-      return value._id;
+      return target._id;
     }
     _encode(value, visiting = new Set(), depth = 0) {
       if (value === undefined) return { $arkts: 'undefined' };
-      if (value === null || typeof value === 'string' || typeof value === 'boolean' ||
-          (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0))) return value;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+      if (typeof value === 'number') {
+        if (Number.isNaN(value)) return { $arkts: 'number', value: 'NaN' };
+        if (!Number.isFinite(value)) return { $arkts: 'number', value: value < 0 ? '-Infinity' : 'Infinity' };
+        if (Object.is(value, -0)) return { $arkts: 'number', value: '-0' };
+        return value;
+      }
+      if (typeof value === 'bigint') return { $arkts: 'bigint', value: value.toString() };
       if (value instanceof LiveObject) return { $arkts: 'reference', id: this._objectId(value) };
       if (value instanceof ScriptCallback) {
         if (value._bridge !== this || !this._callbacks.has(value._id))
           throw new BridgeError('CALLBACK_CLOSED', 'Expected an active callback from this session');
         return { $arkts: 'callback', id: value._id };
       }
-      if (typeof value !== 'object' || depth === 16)
-        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a scalar, live reference, array, or plain record');
+      const binary = binaryDescriptor(value);
+      if (binary !== null) {
+        if (binary.bytes.length > 2 * 1024 * 1024)
+          throw new BridgeError('SIZE_LIMIT', 'Binary argument exceeds 2 MiB; write via $writeBytes instead');
+        return { $arkts: 'bytes', view: binary.view, base64: encodeBase64(binary.bytes) };
+      }
+      if (value instanceof Date || objectTag(value) === '[object Date]') {
+        const ms = value.getTime();
+        return { $arkts: 'date', ms: Number.isFinite(ms) ? ms : 'NaN' };
+      }
+      if (value instanceof RegExp || objectTag(value) === '[object RegExp]') {
+        return { $arkts: 'regexp', source: value.source, flags: value.flags };
+      }
+      if (typeof value !== 'object' || depth === 32)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a scalar, BigInt, binary view, Date, RegExp, live reference, array, or plain record');
       if (visiting.has(value)) throw new BridgeError('ARGUMENT_MISMATCH', 'Cyclic bridge argument');
       visiting.add(value);
       const copy = key => {
@@ -412,47 +1040,111 @@
       };
       try {
         if (Array.isArray(value)) {
-          if (value.length > 1024) throw new BridgeError('SIZE_LIMIT', 'Argument array exceeds 1024 elements');
+          if (value.length > 8192) throw new BridgeError('SIZE_LIMIT', 'Argument array exceeds 8192 elements');
           return { $arkts: 'array', items: Array.from({ length: value.length }, (_, index) => copy(index)) };
         }
         const prototype = Object.getPrototypeOf(value);
         if (prototype !== null && Object.getPrototypeOf(prototype) !== null)
           throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a plain record');
         const keys = Object.keys(value);
-        if (keys.length > 1024) throw new BridgeError('SIZE_LIMIT', 'Argument record exceeds 1024 keys');
+        if (keys.length > 8192) throw new BridgeError('SIZE_LIMIT', 'Argument record exceeds 8192 keys');
         return { $arkts: 'record', items: keys.map(key => [key, copy(key)]) };
       } finally {
         visiting.delete(value);
       }
     }
-    _decode(value) {
+    _decode(value, scope = null) {
       if (value === null || typeof value !== 'object') return value;
       if (value.$arkts === 'undefined') return undefined;
+      if (value.$arkts === 'number') {
+        if (value.value === 'NaN') return NaN;
+        if (value.value === 'Infinity') return Infinity;
+        if (value.value === '-Infinity') return -Infinity;
+        if (value.value === '-0') return -0;
+        throw new BridgeError('PROTOCOL_ERROR', 'Invalid special number encoding');
+      }
+      if (value.$arkts === 'bigint') {
+        if (typeof value.value !== 'string') throw new BridgeError('PROTOCOL_ERROR', 'Invalid BigInt encoding');
+        return BigInt(value.value);
+      }
       if (value.$arkts !== 'reference' || !Number.isInteger(value.id) || value.id < 1 ||
-          value.id > 0xffffffff || !['object', 'array', 'function', 'promise'].includes(value.kind))
+          value.id > 0xffffffff || !['object', 'array', 'function', 'promise', 'bytes'].includes(value.kind))
         throw new BridgeError('PROTOCOL_ERROR', 'Expected a marshalled ArkTS value');
-      return liveObject(this, value.id, value.kind);
+      return liveObject(this, value.id, value.kind, value.className, value.byteLength, scope);
     }
-    async _valueRequest(request) {
-      return this._decode(await this._request(request));
+    async _valueRequest(request, scope = null) {
+      return this._decode(await this._request(request), scope);
     }
-    async _call(operation, args, fields) {
-      if ((fields.method !== undefined && typeof fields.method !== 'string') || !Array.isArray(args) || args.length > 16)
-        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a method identity and up to 16 arguments');
-      return this._valueRequest({ operation, arguments: Array.from(args, value => this._encode(value)), ...fields });
+    async _call(operation, args, fields, scope = null) {
+      if ((fields.method !== undefined && typeof fields.method !== 'string') || !Array.isArray(args) || args.length > 32)
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a method identity and up to 32 arguments');
+      return this._valueRequest({ operation, arguments: Array.from(args, value => this._encode(value)), ...fields }, scope);
     }
     close() {
       if (this._closed) return;
       this._closed = true;
+      this._state.closed = true;
       this._stopCallbacks();
+      if (this._pollTimer !== null) {
+        clearTimeout(this._pollTimer);
+        this._pollTimer = null;
+      }
       // Weak callbacks may be deferred; explicit close must cancel immediately.
       this._abi.close(this._session);
-      for (const [ticket, pending] of this._pending) {
-        clearInterval(pending.timer);
+      for (const [, pending] of this._pending) {
         pending.reject(new BridgeError('SESSION_CLOSED', 'Bridge session closed'));
       }
       this._pending.clear();
       Script.unbindWeak(this._weak);
+    }
+    _schedulePoll(delay) {
+      if (this._pollTimer !== null || this._closed || this._pending.size === 0) return;
+      this._pollTimer = setTimeout(() => {
+        this._pollTimer = null;
+        this._pollPending();
+      }, delay);
+    }
+    _pollPending() {
+      if (this._closed || this._pending.size === 0) return;
+      const now = Date.now();
+      let progress = false;
+      for (const [ticket, pending] of Array.from(this._pending)) {
+        const finish = () => {
+          this._pending.delete(ticket);
+          this._abi.release(this._session, ticket);
+        };
+        try {
+          const size = this._abi.read(this._session, ticket, NULL, 0);
+          if (size < 0) throw new BridgeError('SESSION_CLOSED', 'Bridge ticket is no longer valid');
+          if (size === 0) {
+            if (now >= pending.deadline)
+              throw new BridgeError('TIMEOUT', 'ArkTS response timed out; an executing method cannot be interrupted');
+            continue;
+          }
+          if (size > MAX_RESPONSE_BYTES) throw new BridgeError('PROTOCOL_ERROR', 'Invalid bridge response size');
+          const buffer = Memory.alloc(size);
+          if (this._abi.read(this._session, ticket, buffer, size) !== size)
+            throw new BridgeError('PROTOCOL_ERROR', 'Bridge response changed while reading');
+          const response = JSON.parse(buffer.readUtf8String());
+          finish();
+          progress = true;
+          this.lastExecution = {
+            registrationThread: response.registrationThread,
+            executionThread: response.executionThread,
+            originThread: response.originThread
+          };
+          if (response.ok) pending.resolve(response.result);
+          else pending.reject(new BridgeError(response.error.code, response.error.message, response.error));
+        } catch (error) {
+          finish();
+          progress = true;
+          pending.reject(error);
+        }
+      }
+      if (!this._closed && this._pending.size > 0) {
+        this._pollDelay = progress ? 1 : Math.min(this._pollDelay * 2, 4);
+        this._schedulePoll(this._pollDelay);
+      }
     }
     _request(request) {
       if (this._closed)
@@ -461,52 +1153,91 @@
       if (ticket === 0)
         return Promise.reject(new BridgeError('SUBMIT_REJECTED', 'Bridge unavailable or request/queue limit exceeded'));
       return new Promise((resolve, reject) => {
-        const deadline = Date.now() + this._timeout;
-        const finish = () => {
-          const pending = this._pending.get(ticket);
-          if (pending) clearInterval(pending.timer);
-          this._pending.delete(ticket);
-          this._abi.release(this._session, ticket);
-        };
-        const poll = () => {
-          try {
-            const size = this._abi.read(this._session, ticket, NULL, 0);
-            if (size < 0) throw new BridgeError('SESSION_CLOSED', 'Bridge ticket is no longer valid');
-            if (size === 0) {
-              if (Date.now() >= deadline) throw new BridgeError('TIMEOUT', 'ArkTS response timed out; an executing method cannot be interrupted');
-              return;
-            }
-            if (size > 65537) throw new BridgeError('PROTOCOL_ERROR', 'Invalid bridge response size');
-            const buffer = Memory.alloc(size);
-            if (this._abi.read(this._session, ticket, buffer, size) !== size)
-              throw new BridgeError('PROTOCOL_ERROR', 'Bridge response changed while reading');
-            const response = JSON.parse(buffer.readUtf8String());
-            finish();
-            this.lastExecution = {
-              registrationThread: response.registrationThread,
-              executionThread: response.executionThread,
-              originThread: response.originThread
-            };
-            if (response.ok) resolve(response.result);
-            else reject(new BridgeError(response.error.code, response.error.message));
-          } catch (error) { finish(); reject(error); }
-        };
-        const timer = setInterval(poll, 5);
-        this._pending.set(ticket, { timer, reject });
+        this._pending.set(ticket, { deadline: Date.now() + this._timeout, resolve, reject });
+        this._pollDelay = 1;
+        this._schedulePoll(1);
       });
     }
   }
+
+  let defaultOptions = {};
   let defaultConnection;
-  async function choose(selector, connection) {
-    const type = normalizeTypeSelector(selector);
-    const bridge = connection ?? (defaultConnection ??= new Connection());
-    const ids = await bridge._request({ operation: 'heap.choose', selector: type });
-    if (!Array.isArray(ids) || ids.some(id => !Number.isInteger(id) || id < 1 || id > 0xffffffff))
-      throw new BridgeError('PROTOCOL_ERROR', 'Expected live object handle IDs');
-    return ids.map(id => liveObject(bridge, id));
+
+  function getDefaultConnection() {
+    if (defaultConnection && !defaultConnection._closed) return defaultConnection;
+    defaultConnection = new Connection(defaultOptions);
+    return defaultConnection;
   }
 
-  const api = { version: '0.2.0', connect: options => new Connection(options), choose: selector => choose(selector), BridgeError, HeapSnapshot };
+  function isAvailable() {
+    try {
+      if (Process.codeSigningPolicy !== 'required') return false;
+      const moduleName = defaultOptions.module || 'libarktsbridge.so';
+      const mod = typeof Process.findModuleByName === 'function'
+        ? Process.findModuleByName(moduleName)
+        : Process.getModuleByName(moduleName);
+      if (mod === null || mod === undefined) return false;
+      const readyAddr = findExport(mod, 'frida_arkts_bridge_ready');
+      if (readyAddr !== null) {
+        const readyFn = new NativeFunction(readyAddr, 'uint32', []);
+        return readyFn() === 1;
+      }
+      return findExport(mod, 'frida_arkts_bridge_open') !== null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  const api = {
+    version: VERSION,
+    get available() { return isAvailable(); },
+    configure(options = {}) {
+      if (options === null || typeof options !== 'object' || Array.isArray(options))
+        throw new BridgeError('ARGUMENT_MISMATCH', 'Expected a configuration options object');
+      defaultOptions = { ...defaultOptions, ...options };
+      if (defaultConnection && !defaultConnection._closed && typeof options.timeout === 'number')
+        defaultConnection._timeout = options.timeout;
+    },
+    connect: options => new Connection({ ...defaultOptions, ...(options || {}) }),
+    close() {
+      if (defaultConnection && !defaultConnection._closed) defaultConnection.close();
+      defaultConnection = undefined;
+    },
+    perform(fn, options = {}) {
+      const bridge = options?.connection ?? getDefaultConnection();
+      return bridge.perform(fn);
+    },
+    retain(object) {
+      if (object instanceof ScriptCallback) return object.$retain();
+      if (object instanceof LiveObject) return object.$retain();
+      throw new BridgeError('OBJECT_HANDLE_INVALID', 'Expected a live object or callback handle');
+    },
+    capabilities: () => getDefaultConnection().capabilities(),
+    enumerateMethods: () => getDefaultConnection().enumerateMethods(),
+    enumerateRoots: () => getDefaultConnection().enumerateRoots(),
+    discoverMethods: root => getDefaultConnection().discoverMethods(root),
+    invokeDiscovered: (method, args) => getDefaultConnection().invokeDiscovered(method, args),
+    releaseDiscovered: method => getDefaultConnection().releaseDiscovered(method),
+    invoke: (method, args) => getDefaultConnection().invoke(method, args),
+    takeHeapSnapshot: () => getDefaultConnection().takeHeapSnapshot(),
+    enumerateClasses: filterOrCallbacks => getDefaultConnection().enumerateClasses(filterOrCallbacks),
+    enumerateTypes: filterOrCallbacks => getDefaultConnection().enumerateTypes(filterOrCallbacks),
+    async use(selector) {
+      normalizeTypeSelector(selector);
+      return getDefaultConnection().use(selector);
+    },
+    async choose(selector, optionsOrCallbacks) {
+      normalizeTypeSelector(selector);
+      normalizeChooseOptions(optionsOrCallbacks);
+      return getDefaultConnection().choose(selector, optionsOrCallbacks);
+    },
+    global: () => getDefaultConnection().global(),
+    callback: handler => getDefaultConnection().callback(handler),
+    BridgeError,
+    HeapSnapshot,
+    LiveObject
+  };
+
   if (typeof module === 'object' && module.exports) module.exports = api;
   else globalThis.ArkTS = api;
 })();
