@@ -1,5 +1,8 @@
 # frida-arkts-bridge
 
+[Try the standalone HarmonyOS example](docs/quickstart.md) to select a live
+ArkTS object, inspect its fields and call a method through embedded Frida Gadget.
+
 This is an independent bridge layer. It does not add ArkTS runtime assumptions
 to Gum, require Native Interceptor, or generate executable callbacks. Its first
 target is the OHOS ARM64 Gadget with `code_signing: "required"` and QuickJS.

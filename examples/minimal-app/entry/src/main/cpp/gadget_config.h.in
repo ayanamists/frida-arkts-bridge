@@ -1,0 +1,2 @@
+#pragma once
+static const char kGadgetConfig[] = R"config(@GADGET_CONFIG@)config";
