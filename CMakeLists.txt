@@ -2,6 +2,14 @@ cmake_minimum_required(VERSION 3.16)
 project(frida_arkts_bridge LANGUAGES CXX)
 add_library(arktsbridge SHARED
   native/bridge.cpp
+  native/request_dispatch.cpp
+  native/value_codec.cpp
+  native/callbacks.cpp
+  native/runtime_discovery.cpp
+  native/transport.cpp
+  native/napi_values.cpp
+  native/byte_views.cpp
+  native/object_inspection.cpp
   native/stock_heap.cpp
   native/compat/ark_runtime.cpp)
 target_compile_features(arktsbridge PRIVATE cxx_std_17)
