@@ -11,7 +11,7 @@ def main():
     args = parser.parse_args()
 
     example = Path(__file__).resolve().parent
-    source = (example.parents[1] / "index.js").read_text(encoding="utf-8")
+    source = (example.parents[1] / "build" / "index.js").read_text(encoding="utf-8")
     source += "\n" + (example / "probe.js").read_text(encoding="utf-8")
 
     device = frida.get_device_manager().add_remote_device(args.endpoint)

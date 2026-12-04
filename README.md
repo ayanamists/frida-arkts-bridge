@@ -17,7 +17,11 @@ exposes constructors and their methods across App modules.
 
 ## Integration
 
-Run the standalone JavaScript tests with `npm test`. Load `index.js` in a
+Edit the JavaScript modules in `lib/`. Run `npm ci` to install the build tools,
+then `npm run build` to generate `build/index.js`. Both `npm test` and
+`npm pack` build it automatically.
+
+Load `build/index.js` in a
 Frida script running inside the App's embedded Gadget. The device-side
 bridge is built with the OHOS Native SDK and packaged with that App.
 
@@ -48,7 +52,7 @@ before publishing any method from that root. Registration retains the receiver
 until environment teardown; script disposal releases transport sessions, not
 registered App roots.
 
-Load `index.js` into a Frida script, or bundle its CommonJS export. Then:
+Load `build/index.js` into a Frida script, or bundle its CommonJS export. Then:
 
 ```js
 const bridge = ArkTS.connect();

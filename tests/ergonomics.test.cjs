@@ -74,7 +74,7 @@ function createHarness(respond, options = {}) {
     setInterval,
     clearInterval
   };
-  vm.runInNewContext(readFileSync(require.resolve('../index.js'), 'utf8'), context);
+  vm.runInNewContext(readFileSync(require.resolve('..'), 'utf8'), context);
   return {
     ArkTS: context.ArkTS,
     calls,

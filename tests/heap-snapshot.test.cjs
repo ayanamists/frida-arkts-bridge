@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { HeapSnapshot } = require('../index.js');
+const { HeapSnapshot } = require('..');
 
 // Structural tests only. Actual VM dumps are exercised on the ARM64 device;
 // this tiny graph checks malformed-input rejection without shipping heap data.

@@ -64,6 +64,7 @@ hdc shell aa start -b com.example.fridaarktsdemo -m entry -a EntryAbility --ps f
 hdc fport tcp:27042 tcp:27042
 python3 -m venv .venv
 .venv/bin/python -m pip install frida==17.27.5
+(cd ../.. && npm ci && npm run build)
 .venv/bin/python probe.py
 ```
 
