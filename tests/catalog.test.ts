@@ -1,13 +1,15 @@
-const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
-const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { test } = require('node:test');
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'vitest';
 
-function createStubParser(dir) {
+function createStubParser(dir: string) {
   const parserFile = path.join(dir, 'stub-ts.cjs');
-  writeFileSync(parserFile, `
+  writeFileSync(
+    parserFile,
+    `
     const SyntaxKind = {
       ClassDeclaration: 1,
       StructDeclaration: 2,
@@ -61,7 +63,8 @@ function createStubParser(dir) {
       isDecorator: node => node.kind === SyntaxKind.Decorator,
       flattenDiagnosticMessageText: msg => String(msg)
     };
-  `);
+  `,
+  );
   return parserFile;
 }
 
@@ -78,7 +81,9 @@ test('prepare-type-catalog indexes classes and @Component structs while deferrin
     mkdirSync(modelDir, { recursive: true });
     mkdirSync(compDir, { recursive: true });
 
-    writeFileSync(path.join(sourceDir, 'PrivateFixture.ets'), `
+    writeFileSync(
+      path.join(sourceDir, 'PrivateFixture.ets'),
+      `
 class HiddenFixture {
   val(): number { return 1; }
 }
@@ -91,8 +96,11 @@ struct StagedWidget {
 declare class AmbientOnly {
   x(): void;
 }
-`);
-    writeFileSync(path.join(modelDir, 'Store.ets'), `
+`,
+    );
+    writeFileSync(
+      path.join(modelDir, 'Store.ets'),
+      `
 export class PublicModel {
   id: string = '1';
 }
@@ -102,8 +110,11 @@ class InternalHelper {
 export default class DefaultStore {
   ok: boolean = true;
 }
-`);
-    writeFileSync(path.join(compDir, 'Cards.ets'), `
+`,
+    );
+    writeFileSync(
+      path.join(compDir, 'Cards.ets'),
+      `
 @Component
 export struct TaskCard {
   build() {
@@ -117,36 +128,66 @@ export struct MainPage {
     Column() {}
   }
 }
-`);
+`,
+    );
 
-    const script = path.resolve(__dirname, '../tools/prepare-type-catalog.cjs');
+    const script = path.resolve(import.meta.dirname, '../tools/prepare-type-catalog.cjs');
     execFileSync(process.execPath, [
-      script, parser, sourceDir, targetDir, modelDir,
-      '--business', compDir, '--module', 'entry', '--manifest', manifestFile
+      script,
+      parser,
+      sourceDir,
+      targetDir,
+      modelDir,
+      '--business',
+      compDir,
+      '--module',
+      'entry',
+      '--manifest',
+      manifestFile,
     ]);
 
     const generated = readFileSync(path.join(targetDir, 'GeneratedTypes.ets'), 'utf8');
     const staged = readFileSync(path.join(targetDir, 'PrivateFixture.ets'), 'utf8');
-    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    const manifest: {
+      indexed: { name: string; kind: string }[];
+      skipped: { name: string; reason: string }[];
+    } = JSON.parse(readFileSync(manifestFile, 'utf8'));
 
-    assert.match(staged, /registerHeapType\(\{"name":"HiddenFixture","module":"entry","file":"ets\/fixtures\/PrivateFixture\.ets"\}, HiddenFixture\)/);
-    assert.match(staged, /registerHeapType\(\{"name":"StagedWidget","module":"entry","file":"ets\/fixtures\/PrivateFixture\.ets"\}, StagedWidget\)/);
+    assert.match(
+      staged,
+      /registerHeapType\(\{"name":"HiddenFixture","module":"entry","file":"ets\/fixtures\/PrivateFixture\.ets"\}, HiddenFixture\)/,
+    );
+    assert.match(
+      staged,
+      /registerHeapType\(\{"name":"StagedWidget","module":"entry","file":"ets\/fixtures\/PrivateFixture\.ets"\}, StagedWidget\)/,
+    );
     assert.doesNotMatch(staged, /registerHeapType.*AmbientOnly/);
 
-    assert.match(generated, /registerHeapType\(\{"name":"PublicModel","module":"entry","file":"ets\/model\/Store\.ets"\}, AppClass0\)/);
-    assert.match(generated, /registerHeapType\(\{"name":"DefaultStore","module":"entry","file":"ets\/model\/Store\.ets"\}, AppClass1\)/);
-    assert.match(generated, /registerHeapType\(\{"name":"TaskCard","module":"entry","file":"ets\/components\/Cards\.ets"\}, AppClass2\)/);
+    assert.match(
+      generated,
+      /registerHeapType\(\{"name":"PublicModel","module":"entry","file":"ets\/model\/Store\.ets"\}, AppClass0\)/,
+    );
+    assert.match(
+      generated,
+      /registerHeapType\(\{"name":"DefaultStore","module":"entry","file":"ets\/model\/Store\.ets"\}, AppClass1\)/,
+    );
+    assert.match(
+      generated,
+      /registerHeapType\(\{"name":"TaskCard","module":"entry","file":"ets\/components\/Cards\.ets"\}, AppClass2\)/,
+    );
     assert.doesNotMatch(generated, /MainPage/);
     assert.doesNotMatch(generated, /InternalHelper/);
 
-    assert.ok(manifest.indexed.some(i => i.name === 'TaskCard' && i.kind === 'struct'));
-    assert.ok(manifest.indexed.some(i => i.name === 'StagedWidget' && i.kind === 'struct'));
-    assert.ok(manifest.skipped.some(s => s.name === 'MainPage' && s.reason === 'entry-struct-deferred'));
-    assert.ok(manifest.skipped.some(s => s.name === 'InternalHelper' && s.reason === 'not-exported'));
+    assert.ok(manifest.indexed.some((i) => i.name === 'TaskCard' && i.kind === 'struct'));
+    assert.ok(manifest.indexed.some((i) => i.name === 'StagedWidget' && i.kind === 'struct'));
+    assert.ok(manifest.skipped.some((s) => s.name === 'MainPage' && s.reason === 'entry-struct-deferred'));
+    assert.ok(manifest.skipped.some((s) => s.name === 'InternalHelper' && s.reason === 'not-exported'));
 
     // Real syntax errors outside structs must still fail.
     writeFileSync(path.join(modelDir, 'Broken.ets'), 'SYNTAX_ERROR_OUTSIDE\n');
-    assert.throws(() => execFileSync(process.execPath, [script, parser, sourceDir, targetDir, modelDir], { stdio: 'pipe' }));
+    assert.throws(() =>
+      execFileSync(process.execPath, [script, parser, sourceDir, targetDir, modelDir], { stdio: 'pipe' }),
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

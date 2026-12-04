@@ -5,7 +5,7 @@ const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 const BASE64_DECODE = new Int16Array(128).fill(-1);
 for (let i = 0; i < BASE64_ALPHABET.length; i++) BASE64_DECODE[BASE64_ALPHABET.charCodeAt(i)] = i;
 
-export function encodeBase64(bytes) {
+export function encodeBase64(bytes: Uint8Array) {
   let out = '';
   const len = bytes.length;
   for (let i = 0; i < len; i += 3) {
@@ -21,7 +21,7 @@ export function encodeBase64(bytes) {
   return out;
 }
 
-export function decodeBase64(input) {
+export function decodeBase64(input: string) {
   if (typeof input !== 'string' || input.length % 4 !== 0)
     throw new BridgeError('PROTOCOL_ERROR', 'Invalid Base64 length');
   if (input.length === 0) return new Uint8Array(0);
@@ -39,8 +39,8 @@ export function decodeBase64(input) {
     const pad3 = cd === 61;
     const a = ca < 128 ? BASE64_DECODE[ca] : -1;
     const b = cb < 128 ? BASE64_DECODE[cb] : -1;
-    const c = pad2 ? 0 : (cc < 128 ? BASE64_DECODE[cc] : -1);
-    const d = pad3 ? 0 : (cd < 128 ? BASE64_DECODE[cd] : -1);
+    const c = pad2 ? 0 : cc < 128 ? BASE64_DECODE[cc] : -1;
+    const d = pad3 ? 0 : cd < 128 ? BASE64_DECODE[cd] : -1;
     if (a < 0 || b < 0 || c < 0 || d < 0 || (pad2 && !pad3) || ((pad2 || pad3) && i + 4 !== input.length))
       throw new BridgeError('PROTOCOL_ERROR', 'Invalid Base64 payload');
     const triple = (a << 18) | (b << 12) | (c << 6) | d;
@@ -51,14 +51,14 @@ export function decodeBase64(input) {
   return out;
 }
 
-export function objectTag(value) {
+export function objectTag(value: unknown) {
   return Object.prototype.toString.call(value);
 }
 
-export function binaryDescriptor(value) {
+export function binaryDescriptor(value: unknown) {
   const tag = objectTag(value);
   if (tag === '[object ArrayBuffer]')
-    return { view: 'ArrayBuffer', bytes: new Uint8Array(value) };
+    return { view: 'ArrayBuffer', bytes: new Uint8Array(value as ArrayBuffer) };
   if (ArrayBuffer.isView(value)) {
     const view = tag === '[object DataView]' ? 'DataView' : tag.slice(8, -1);
     if (view) return { view, bytes: new Uint8Array(value.buffer, value.byteOffset, value.byteLength) };

@@ -1,5 +1,14 @@
 export class BridgeError extends Error {
-  constructor(code, message, detail) {
+  code: string;
+  arktsName?: string;
+  arktsCode?: string;
+  arktsStack?: string;
+
+  constructor(
+    code: string,
+    message: string,
+    detail?: { arktsName?: string; arktsCode?: string; arktsStack?: string },
+  ) {
     super(message);
     this.name = 'ArkTSBridgeError';
     this.code = code;

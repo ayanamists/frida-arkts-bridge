@@ -5,13 +5,41 @@
   "main": "build/index.js",
   "license": "SEE LICENSE IN COPYING",
   "scripts": {
-    "build": "node tools/build-js.mjs",
+    "build": "tsc && node tools/build-js.mjs",
     "pretest": "npm run build",
-    "test": "node --test tests/*.test.cjs",
+    "test": "vitest run",
     "prepack": "npm run build",
-    "build:device-tests": "esbuild tests/device.js --bundle --format=iife --target=es2020 --outfile=build/device-tests.js"
+    "build:device-tests": "tsc -p tsconfig.device.json && esbuild tests/device.ts --bundle --format=iife --target=es2020 --outfile=build/device-tests.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.device.json && tsc -p tsconfig.tests.json",
+    "lint": "biome check .",
+    "format": "biome format --write ."
   },
   "devDependencies": {
-    "esbuild": "0.25.12"
+    "@biomejs/biome": "2.3.8",
+    "@types/node": "22.20.7",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3",
+    "vitest": "3.2.6"
+  },
+  "types": "build/types/index.d.ts",
+  "files": [
+    "build/index.js",
+    "build/types",
+    "lib",
+    "tools",
+    "native",
+    "CMakeLists.txt",
+    "types",
+    "docs",
+    "examples",
+    "fixtures",
+    "tests",
+    "tsconfig.json",
+    "biome.json",
+    "tsconfig.device.json",
+    "tsconfig.tests.json"
+  ],
+  "dependencies": {
+    "@types/frida-gum": "19.13.0"
   }
 }

@@ -24,17 +24,14 @@ function parseArgs(argv) {
   const [parser, source, target, businessArg, positionalModule] = positional;
   if (!businessArg && extraBusiness.length === 0)
     throw new Error('Expected SDK TypeScript, fixture source, generated directory and business directory');
-  const businessDirs = [
-    ...(businessArg ? businessArg.split(',').filter(Boolean) : []),
-    ...extraBusiness
-  ];
+  const businessDirs = [...(businessArg ? businessArg.split(',').filter(Boolean) : []), ...extraBusiness];
   return {
     parser,
     source,
     target,
     businessDirs,
     moduleName: moduleName || positionalModule || 'entry',
-    manifestPath
+    manifestPath,
   };
 }
 
@@ -52,21 +49,21 @@ function isStructDeclaration(node) {
 }
 
 function hasModifier(node, kind) {
-  return Boolean(node.modifiers?.some(modifier => modifier.kind === kind));
+  return Boolean(node.modifiers?.some((modifier) => modifier.kind === kind));
 }
 
 function hasDecorator(node, sourceFile, decoratorName) {
   const modifiers = node.modifiers || [];
   const legacyDecorators = node.decorators || [];
   for (const item of [...modifiers, ...legacyDecorators]) {
-    const isDec = typeof ts.isDecorator === 'function'
-      ? ts.isDecorator(item)
-      : item.kind === ts.SyntaxKind.Decorator;
+    const isDec =
+      typeof ts.isDecorator === 'function' ? ts.isDecorator(item) : item.kind === ts.SyntaxKind.Decorator;
     if (!isDec) continue;
     const expr = item.expression;
     if (!expr) continue;
-    const text = typeof expr.getText === 'function' ? expr.getText(sourceFile) : String(expr.escapedText || '');
-    if (text === decoratorName || text.startsWith(decoratorName + '(')) return true;
+    const text =
+      typeof expr.getText === 'function' ? expr.getText(sourceFile) : String(expr.escapedText || '');
+    if (text === decoratorName || text.startsWith(`${decoratorName}(`)) return true;
   }
   return false;
 }
@@ -75,15 +72,19 @@ function declarations(file, text) {
   const kind = ts.ScriptKind.ETS !== undefined ? ts.ScriptKind.ETS : ts.ScriptKind.TS;
   const parsed = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
   const structRanges = parsed.statements
-    .filter(node => isStructDeclaration(node))
-    .map(node => ({ start: node.pos, end: node.end }));
-  const fatalDiagnostics = parsed.parseDiagnostics.filter(diag => {
+    .filter((node) => isStructDeclaration(node))
+    .map((node) => ({ start: node.pos, end: node.end }));
+  const fatalDiagnostics = parsed.parseDiagnostics.filter((diag) => {
     if (structRanges.length === 0 || typeof diag.start !== 'number') return true;
-    return !structRanges.some(range => diag.start >= range.start && diag.start <= range.end);
+    return !structRanges.some((range) => diag.start >= range.start && diag.start <= range.end);
   });
   if (fatalDiagnostics.length !== 0)
-    throw new Error('Unable to index ' + file + '\n' +
-      fatalDiagnostics.map(item => ts.flattenDiagnosticMessageText(item.messageText, '\n')).join('\n'));
+    throw new Error(
+      'Unable to index ' +
+        file +
+        '\n' +
+        fatalDiagnostics.map((item) => ts.flattenDiagnosticMessageText(item.messageText, '\n')).join('\n'),
+    );
   const results = [];
   for (const node of parsed.statements) {
     const isClass = ts.isClassDeclaration(node);
@@ -95,7 +96,7 @@ function declarations(file, text) {
       kind: isStruct ? 'struct' : 'class',
       exported: hasModifier(node, ts.SyntaxKind.ExportKeyword),
       isDefault: hasModifier(node, ts.SyntaxKind.DefaultKeyword),
-      isEntry: isStruct && hasDecorator(node, parsed, 'Entry')
+      isEntry: isStruct && hasDecorator(node, parsed, 'Entry'),
     });
   }
   return results;
@@ -103,11 +104,14 @@ function declarations(file, text) {
 
 function files(directory) {
   if (!fs.existsSync(directory)) return [];
-  return fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
-    const file = path.join(directory, entry.name);
-    if (entry.isDirectory()) return files(file);
-    return entry.isFile() && file.endsWith('.ets') ? [file] : [];
-  }).sort();
+  return fs
+    .readdirSync(directory, { withFileTypes: true })
+    .flatMap((entry) => {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory()) return files(file);
+      return entry.isFile() && file.endsWith('.ets') ? [file] : [];
+    })
+    .sort();
 }
 
 function write(file, contents) {
@@ -126,7 +130,7 @@ function relative(root, file) {
 
 function modulePath(file) {
   const specifier = relative(config.target, file).replace(/\.ets$/, '');
-  return JSON.stringify(specifier.startsWith('.') ? specifier : './' + specifier);
+  return JSON.stringify(specifier.startsWith('.') ? specifier : `./${specifier}`);
 }
 
 function registration(name, file, binding) {
@@ -143,25 +147,41 @@ for (const [index, file] of files(config.source).entries()) {
   const decls = declarations(file, original);
   const sourceFile = relative(config.source, file);
   const output = path.join(config.target, sourceFile);
-  const fileKey = 'ets/' + path.basename(config.target) + '/' + sourceFile;
+  const fileKey = `ets/${path.basename(config.target)}/${sourceFile}`;
   const registrable = [];
   for (const decl of decls) {
     if (decl.isEntry) {
-      manifest.skipped.push({ name: decl.name, file: fileKey, kind: decl.kind, reason: 'entry-struct-deferred' });
+      manifest.skipped.push({
+        name: decl.name,
+        file: fileKey,
+        kind: decl.kind,
+        reason: 'entry-struct-deferred',
+      });
       continue;
     }
     const key = `${config.moduleName}|${fileKey}|${decl.name}`;
     if (!seenSelectors.has(key)) {
       seenSelectors.add(key);
       registrable.push(decl);
-      manifest.indexed.push({ name: decl.name, module: config.moduleName, file: fileKey, kind: decl.kind, source: 'staged' });
+      manifest.indexed.push({
+        name: decl.name,
+        module: config.moduleName,
+        file: fileKey,
+        kind: decl.kind,
+        source: 'staged',
+      });
     }
   }
   let contents = original;
   if (registrable.length !== 0) {
-    const alias = 'registerFile' + index;
-    contents = bridgeImport + '\n' + original + `\nexport function ${registerName}(): void {\n` +
-      registrable.map(decl => registration(decl.name, fileKey, decl.name)).join('') + '}\n';
+    const alias = `registerFile${index}`;
+    contents =
+      bridgeImport +
+      '\n' +
+      original +
+      `\nexport function ${registerName}(): void {\n` +
+      registrable.map((decl) => registration(decl.name, fileKey, decl.name)).join('') +
+      '}\n';
     imports.push(`import { ${registerName} as ${alias} } from ${modulePath(output)};`);
     entries.push(`  ${alias}();\n`);
   }
@@ -171,10 +191,15 @@ for (const [index, file] of files(config.source).entries()) {
 let next = 0;
 for (const businessDir of config.businessDirs) {
   for (const file of files(businessDir)) {
-    const fileKey = 'ets/' + relative(path.dirname(config.target), file);
+    const fileKey = `ets/${relative(path.dirname(config.target), file)}`;
     for (const decl of declarations(file, fs.readFileSync(file, 'utf8'))) {
       if (decl.isEntry) {
-        manifest.skipped.push({ name: decl.name, file: fileKey, kind: decl.kind, reason: 'entry-struct-deferred' });
+        manifest.skipped.push({
+          name: decl.name,
+          file: fileKey,
+          kind: decl.kind,
+          reason: 'entry-struct-deferred',
+        });
         continue;
       }
       if (!decl.exported) {
@@ -184,22 +209,33 @@ for (const businessDir of config.businessDirs) {
       const key = `${config.moduleName}|${fileKey}|${decl.name}`;
       if (seenSelectors.has(key)) continue;
       seenSelectors.add(key);
-      const alias = 'AppClass' + next++;
+      const alias = `AppClass${next++}`;
       const binding = decl.isDefault ? alias : `{ ${decl.name} as ${alias} }`;
       imports.push(`import ${binding} from ${modulePath(file)};`);
       entries.push(registration(decl.name, fileKey, alias));
-      manifest.indexed.push({ name: decl.name, module: config.moduleName, file: fileKey, kind: decl.kind, source: 'business-export' });
+      manifest.indexed.push({
+        name: decl.name,
+        module: config.moduleName,
+        file: fileKey,
+        kind: decl.kind,
+        source: 'business-export',
+      });
     }
   }
 }
 
-write(path.join(config.target, 'GeneratedTypes.ets'), imports.join('\n') + '\n\nlet registered = false;\n' +
-  `export function ${registerName}(): void {\n  if (registered) return;\n` +
-  entries.join('') + '  registered = true;\n}\n');
+write(
+  path.join(config.target, 'GeneratedTypes.ets'),
+  imports.join('\n') +
+    '\n\nlet registered = false;\n' +
+    `export function ${registerName}(): void {\n  if (registered) return;\n` +
+    entries.join('') +
+    '  registered = true;\n}\n',
+);
 
 if (config.manifestPath) {
   fs.mkdirSync(path.dirname(config.manifestPath), { recursive: true });
-  fs.writeFileSync(config.manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(config.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 for (const file of files(config.target)) {

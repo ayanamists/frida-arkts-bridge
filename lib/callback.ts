@@ -1,5 +1,12 @@
+import type { Connection } from './connection.js';
+import type { HandleScope } from './scope.js';
 export class ScriptCallback {
-  constructor(bridge, id, scope = null) {
+  _bridge: Connection;
+  _id: number;
+  _scope: HandleScope | null;
+  _released: boolean;
+
+  constructor(bridge: Connection, id: number, scope: HandleScope | null = null) {
     this._bridge = bridge;
     this._id = id;
     this._scope = null;
@@ -15,5 +22,7 @@ export class ScriptCallback {
     if (this._scope !== null) this._scope.untrackCallback(this);
     return this._bridge._releaseCallback(this._id);
   }
-  $release() { return this.release(); }
+  $release() {
+    return this.release();
+  }
 }

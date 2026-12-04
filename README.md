@@ -17,9 +17,14 @@ exposes constructors and their methods across App modules.
 
 ## Integration
 
-Edit the JavaScript modules in `lib/`. Run `npm ci` to install the build tools,
-then `npm run build` to generate `build/index.js`. Both `npm test` and
+Edit the TypeScript modules in `lib/`. Run `npm ci` to install the build tools,
+then `npm run build` to generate `build/index.js` and the package declarations in `build/types/`. Both `npm test` and
 `npm pack` build it automatically.
+
+Run `npm run typecheck` for the bridge, device fixtures and Vitest suites.
+Use `npm run lint` for Biome checks and `npm run format` to apply formatting.
+In the HarmonyOS workspace on NixOS, run Biome inside the SDK shell, e.g.
+`harmony -c "npm run lint"`.
 
 Load `build/index.js` in a
 Frida script running inside the App's embedded Gadget. The device-side
@@ -407,25 +412,25 @@ copies only when the buffer is large enough. Reading does not consume a ticket.
 
 `fixtures/BridgeFixtures.ets` registers 13 actual ArkTS methods across a static
 class and two separate instances. It is independent of ordinary Todo data.
-`tests/session.js` checks metadata, dynamic target selection, scalar/string
+`tests/session.ts` checks metadata, dynamic target selection, scalar/string
 conversion, receiver identity and state across script reloads, argument errors,
 target exceptions, recovery, concurrent requests, immediate close and ticket
 cleanup. It is loaded by the HarmonyOS workspace's `scripts/test-gadget.py
 --arkts`; the existing M1 clean-process and required-policy checks run as part
 of that suite.
 
-`tests/discovery.js` adds private/inherited method calls, getter skipping,
+`tests/discovery.ts` adds private/inherited method calls, getter skipping,
 session ownership, real unregistered heap instances, private function metadata,
 GC disappearance and snapshot cleanup. Run the workspace harness with
 `--discovery` to include M1, M2A and these checks. The first script generation
 in each process captures before and after collection; the next generation
 checks resource cleanup and repeats method discovery without another dump.
-`node tests/heap-snapshot.test.cjs` exercises malformed graph rejection using
+`npm test -- tests/heap-snapshot.test.ts` exercises malformed graph rejection using
 a deliberately tiny synthetic graph; those unit tests are not runtime heap
 evidence.
 
 Run the workspace harness with `--live-choose` on the supported Mate 70.
-In each cold process, `tests/live-choose.js` checks selector equivalence,
+In each cold process, `tests/live-choose.ts` checks selector equivalence,
 session ownership, inspecting fields and calling own and inherited methods
 under `required` without a tracer, and the runtime's system library path. It
 checks that a method mutation appears in a fresh inspection and that a
