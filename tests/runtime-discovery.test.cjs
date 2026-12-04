@@ -100,7 +100,6 @@ test('ArkTS.classes proxy resolves classes and scopes inside perform()', async (
   });
   const releaseCall = h.calls.find(c => c.request.operation === 'heap.object.releaseMany');
   assert.deepEqual(releaseCall.request.objects, [12]);
-  h.ArkTS.close();
 });
 
 test('enumerateClasses supports source/recordName filters and entries pass directly to use/choose', async () => {
@@ -155,7 +154,6 @@ test('enumerateClasses supports source/recordName filters and entries pass direc
     operation: 'heap.choose',
     selector: { name: 'ViewPU' }
   });
-  h.ArkTS.close();
 });
 
 test('enumerateModules and module() validate arguments, filter, stream, and scope handles', async () => {
@@ -219,5 +217,4 @@ test('enumerateModules and module() validate arguments, filter, stream, and scop
   });
   const releaseCall = h.calls.find(c => c.request.operation === 'heap.object.releaseMany');
   assert.deepEqual(releaseCall.request.objects, [51, 52]);
-  h.ArkTS.close();
 });

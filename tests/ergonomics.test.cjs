@@ -7,6 +7,7 @@ function createHarness(respond, options = {}) {
   const calls = [];
   const replies = [];
   const releasedObjects = [];
+  const closedSessions = [];
   const weakCallbacks = new Map();
   let nextWeak = 1;
   let sessions = 0;
@@ -32,7 +33,7 @@ function createHarness(respond, options = {}) {
       return reply.length + 1;
     },
     release() {},
-    close() {}
+    close(session) { closedSessions.push(session); }
   };
   const mod = {
     getExportByName: name => name.replace('frida_arkts_bridge_', ''),
@@ -79,6 +80,7 @@ function createHarness(respond, options = {}) {
     ArkTS: context.ArkTS,
     calls,
     releasedObjects,
+    closedSessions,
     weakCallbacks,
     setPendingCallbacks(n) { pendingCallbacks = n; },
     setReady(n) { ready = n; },
@@ -88,6 +90,8 @@ function createHarness(respond, options = {}) {
 
 test('ArkTS.available reports readiness without opening a session', () => {
   const readyHarness = createHarness(() => ({ ok: true, result: null }), { ready: 1 });
+  for (const name of ['connect', 'configure', 'close'])
+    assert.equal(name in readyHarness.ArkTS, false);
   assert.equal(readyHarness.ArkTS.available, true);
   assert.equal(readyHarness.sessions, 0);
   readyHarness.setReady(0);
@@ -99,6 +103,16 @@ test('ArkTS.available reports readiness without opening a session', () => {
 
   const wrongPolicy = createHarness(() => ({ ok: true, result: null }), { policy: 'optional' });
   assert.equal(wrongPolicy.ArkTS.available, false);
+});
+
+test('public operations share one native session until script unload', async () => {
+  const h = createHarness(() => ({ ok: true, result: [] }));
+  await h.ArkTS.enumerateMethods();
+  await h.ArkTS.perform(ark => ark.enumerateRoots());
+  assert.deepEqual(h.calls.map(call => call.session), [1, 1]);
+  assert.deepEqual(h.closedSessions, []);
+  for (const cleanup of h.weakCallbacks.values()) cleanup();
+  assert.deepEqual(h.closedSessions, [1]);
 });
 
 test('ArkTS.perform auto-releases scoped handles and preserves retained ones', async () => {
@@ -138,7 +152,6 @@ test('ArkTS.perform auto-releases scoped handles and preserves retained ones', a
     if (weakId !== 1) cb();
   }
   assert.deepEqual(h.releasedObjects, [{ session: 1, id: 102 }]);
-  h.ArkTS.close();
 });
 
 test('ArkTS.enumerateClasses supports glob, RegExp, object filters, and streaming callbacks', async () => {
@@ -166,7 +179,6 @@ test('ArkTS.enumerateClasses supports glob, RegExp, object filters, and streamin
   });
   assert.deepEqual(seen, ['Task', 'TaskStore']);
   assert.equal(done, true);
-  h.ArkTS.close();
 });
 
 test('special numbers, BigInt, binary views, Date, RegExp, and $super encode/decode cleanly', async () => {
@@ -215,7 +227,6 @@ test('special numbers, BigInt, binary views, Date, RegExp, and $super encode/dec
   assert.equal(String(buf), '[ArkTS Uint8Array(4)#6]');
   assert.deepEqual(Array.from(await buf.$bytes()), [1, 2, 3, 4]);
   assert.equal(await buf.$writeBytes(new Uint8Array([9, 8]), 1), 2);
-  h.ArkTS.close();
 });
 
 test('structured ArkTS BusinessError fields propagate onto BridgeError', async () => {
@@ -237,7 +248,6 @@ test('structured ArkTS BusinessError fields propagate onto BridgeError', async (
     assert.equal(err.arktsStack, 'at foo (App.ets:12:5)');
     return true;
   });
-  h.ArkTS.close();
 });
 
 test('callback polling stays idle when pending_callbacks is zero and drains when positive', async () => {
@@ -268,5 +278,4 @@ test('callback polling stays idle when pending_callbacks is zero and drains when
   assert.equal(resolves[0].request.value, 42);
 
   await cb.release();
-  h.ArkTS.close();
 });

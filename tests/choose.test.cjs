@@ -105,18 +105,12 @@ test('choose sends the same selector for a name and a name-only object', async (
     { session: 1, request: { operation: 'heap.choose', selector: { name: 'Foo' } } }
   ]);
 
-  const bridge = ArkTS.connect();
   const selector = { name: 'Foo', module: 'entry', file: 'ets/model/Foo.ets' };
-  try {
-    await assert.rejects(bridge.choose(selector, { subclasses: false, limit: 10 }), { code: errorCode });
-    assert.deepEqual(calls[2], {
-      session: 2,
-      request: { operation: 'heap.choose', selector, subclasses: false, limit: 10 }
-    });
-  } finally {
-    bridge.close();
-    ArkTS.close();
-  }
+  await assert.rejects(ArkTS.choose(selector, { subclasses: false, limit: 10 }), { code: errorCode });
+  assert.deepEqual(calls[2], {
+    session: 1,
+    request: { operation: 'heap.choose', selector, subclasses: false, limit: 10 }
+  });
 });
 
 test('chosen objects separate $-prefixed bridge methods from ArkTS methods', async () => {
@@ -129,44 +123,39 @@ test('chosen objects separate $-prefixed bridge methods from ArkTS methods', asy
         ]
       : request.object
   }));
-  const bridge = ArkTS.connect();
-  try {
-    const [first, second] = await bridge.choose('DemoMap');
-    assert.equal(await Promise.resolve(first), first);
-    assert.equal(typeof first.toJSON, 'undefined');
-    assert.equal(typeof first[Symbol.iterator], 'undefined');
-    assert.equal(first.$id, 17);
-    assert.equal(first.$kind, 'object');
-    assert.equal(first.$className, 'DemoMap');
-    assert.equal(String(first), '[ArkTS DemoMap#17]');
-    assert.equal(calls.length, 1);
+  const [first, second] = await ArkTS.choose('DemoMap');
+  assert.equal(await Promise.resolve(first), first);
+  assert.equal(typeof first.toJSON, 'undefined');
+  assert.equal(typeof first[Symbol.iterator], 'undefined');
+  assert.equal(first.$id, 17);
+  assert.equal(first.$kind, 'object');
+  assert.equal(first.$className, 'DemoMap');
+  assert.equal(String(first), '[ArkTS DemoMap#17]');
+  assert.equal(calls.length, 1);
 
-    // Unprefixed names like get/set/release/inspect/invoke/create/call/wait call ArkTS methods directly!
-    const { update, get } = first;
-    assert.equal(await update(9, 'next'), 17);
-    assert.equal(await get('k'), 17);
-    assert.equal(await first.release('arg'), 17);
-    assert.equal(await second.update(2), 23);
+  // Unprefixed names like get/set/release/inspect/invoke/create/call/wait call ArkTS methods directly!
+  const { update, get } = first;
+  assert.equal(await update(9, 'next'), 17);
+  assert.equal(await get('k'), 17);
+  assert.equal(await first.release('arg'), 17);
+  assert.equal(await second.update(2), 23);
 
-    // Bridge operations use $ prefix.
-    assert.equal(await first.$inspect(), 17);
-    assert.equal(await first.$invoke('then'), 17);
-    assert.equal(await first.$get('prop'), 17);
-    assert.equal(await first.$release(), 17);
+  // Bridge operations use $ prefix.
+  assert.equal(await first.$inspect(), 17);
+  assert.equal(await first.$invoke('then'), 17);
+  assert.equal(await first.$get('prop'), 17);
+  assert.equal(await first.$release(), 17);
 
-    assert.deepEqual(calls.slice(1).map(call => call.request), [
-      { operation: 'heap.object.invoke', method: 'update', arguments: [9, 'next'], object: 17 },
-      { operation: 'heap.object.invoke', method: 'get', arguments: ['k'], object: 17 },
-      { operation: 'heap.object.invoke', method: 'release', arguments: ['arg'], object: 17 },
-      { operation: 'heap.object.invoke', method: 'update', arguments: [2], object: 23 },
-      { operation: 'heap.object.inspect', object: 17 },
-      { operation: 'heap.object.invoke', method: 'then', arguments: [], object: 17 },
-      { operation: 'heap.object.get', object: 17, property: 'prop' },
-      { operation: 'heap.object.release', object: 17 }
-    ]);
-  } finally {
-    bridge.close();
-  }
+  assert.deepEqual(calls.slice(1).map(call => call.request), [
+    { operation: 'heap.object.invoke', method: 'update', arguments: [9, 'next'], object: 17 },
+    { operation: 'heap.object.invoke', method: 'get', arguments: ['k'], object: 17 },
+    { operation: 'heap.object.invoke', method: 'release', arguments: ['arg'], object: 17 },
+    { operation: 'heap.object.invoke', method: 'update', arguments: [2], object: 23 },
+    { operation: 'heap.object.inspect', object: 17 },
+    { operation: 'heap.object.invoke', method: 'then', arguments: [], object: 17 },
+    { operation: 'heap.object.get', object: 17, property: 'prop' },
+    { operation: 'heap.object.release', object: 17 }
+  ]);
 });
 
 test('choose supports streaming onMatch/onComplete with early stop and releases unvisited handles', async () => {
@@ -191,5 +180,4 @@ test('choose supports streaming onMatch/onComplete with early stop and releases 
     { operation: 'heap.choose', selector: { name: 'Item' } },
     { operation: 'heap.object.releaseMany', objects: [12, 13] }
   ]);
-  ArkTS.close();
 });

@@ -1,3 +1,5 @@
+import { Connection } from '../lib/connection.js';
+
 rpc.exports.liveChoose = async function (expectBackend) {
   function assert(value, message) { if (!value) throw new Error(message); }
   async function reject(operation, code) {
@@ -10,7 +12,7 @@ rpc.exports.liveChoose = async function (expectBackend) {
   const tracer = /^TracerPid:\s*(\d+)/m.exec(File.readAllText('/proc/self/status'));
   assert(tracer && Number(tracer[1]) === 0, 'Expected a process without a tracer');
   assert(ArkTS.available === true, 'Expected ArkTS.available to be true');
-  const bridge = ArkTS.connect({ timeout: 20000 });
+  const bridge = new Connection({ timeout: 20000 });
   const name = 'HeapOnlyEntity';
   const selector = { name, module: 'entry', file: 'ets/fixtures/HeapFixtures.ets' };
   try {
@@ -79,7 +81,7 @@ rpc.exports.liveChoose = async function (expectBackend) {
       await object.$invoke('advance', [-5]);
     }
     threadCheck();
-    const foreign = ArkTS.connect();
+    const foreign = new Connection();
     try {
       await reject(() => foreign._request({ operation: 'heap.object.inspect', object: object.$id }),
         'OBJECT_HANDLE_INVALID');
@@ -95,7 +97,6 @@ rpc.exports.liveChoose = async function (expectBackend) {
     return { backend: true, values, inspected: true, directCalls: ['reveal', 'fixtureKind', 'advance'], released: true };
   } finally {
     bridge.close();
-    ArkTS.close();
   }
 };
 
@@ -104,7 +105,7 @@ rpc.exports.stockLiveChooseLifetime = async function () {
   if (runtime.path !== '/system/lib64/platformsdk/libark_jsruntime.so')
     throw new Error('Expected the system Ark VM');
 
-  const bridge = ArkTS.connect({ timeout: 20000 });
+  const bridge = new Connection({ timeout: 20000 });
   try {
     const objects = await bridge.choose('HeapOnlyEntity');
     const readValues = async () =>
@@ -133,8 +134,8 @@ rpc.exports.stockLiveChooseLifetime = async function () {
 };
 
 rpc.exports.objectValues = async function () {
-  const bridge = ArkTS.connect();
-  const foreign = ArkTS.connect();
+  const bridge = new Connection();
+  const foreign = new Connection();
   try {
     const types = await bridge.enumerateTypes();
     const type = types.find(item => item.name === 'HeapOnlyEntity' && item.module === 'entry');
@@ -241,7 +242,7 @@ rpc.exports.objectValues = async function () {
 };
 
 rpc.exports.m3aCleanup = async function () {
-  const bridge = ArkTS.connect();
+  const bridge = new Connection();
   try {
     const caps = await bridge.capabilities();
     for (const key of ['liveObjectHandles', 'discoveredMethodHandles', 'activeSnapshots', 'registeredCallbacks', 'pendingCallbacks'])
@@ -253,7 +254,7 @@ rpc.exports.m3aCleanup = async function () {
 };
 
 rpc.exports.catalogDispatch = async function () {
-  const bridge = ArkTS.connect();
+  const bridge = new Connection();
   try {
     const types = await bridge.enumerateTypes();
     const entries = types.filter(type => type.name === 'SameName');
@@ -296,190 +297,185 @@ rpc.exports.ergonomics = async function () {
   }
 
   assert(ArkTS.available === true, 'ArkTS.available must be true');
-  ArkTS.configure({ timeout: 20000 });
-  try {
-    // 1. Top-level ArkTS.perform auto-releases scoped handles while keeping retained ones.
-    let retainedSub;
-    const performSummary = await ArkTS.perform(async ark => {
-      const globalObj = await ark.global();
-      assert(await globalObj.$has('Object'), 'globalThis must have Object');
-      assert(typeof (await globalObj.$toString()) === 'string', '$toString failed on globalThis');
+  // 1. Top-level ArkTS.perform auto-releases scoped handles while keeping retained ones.
+  let retainedSub;
+  const performSummary = await ArkTS.perform(async ark => {
+    const globalObj = await ark.global();
+    assert(await globalObj.$has('Object'), 'globalThis must have Object');
+    assert(typeof (await globalObj.$toString()) === 'string', '$toString failed on globalThis');
 
-      // 2. Method-name collision freedom: ArkTS get/set/release/inspect/invoke/create/wait & Map.get/set.
-      const Service = await ark.use('CollidingService');
-      const svc = await Service.$new();
-      assert(svc.$className === 'CollidingService', 'Expected CollidingService $className');
-      assert(await svc.get('init') === 'ready', 'ArkTS .get() collided with bridge');
-      assert(await svc.set('k', 'v') === 'k=v', 'ArkTS .set() collided with bridge');
-      assert(await svc.get('k') === 'v', 'ArkTS .set() did not persist');
-      assert(await svc.release('done') === 'arkts-release:done', 'ArkTS .release() collided with bridge');
-      assert(await svc.inspect() === 'arkts-inspect:2', 'ArkTS .inspect() collided with bridge');
-      assert(await svc.invoke('ping') === 'arkts-invoke:ping', 'ArkTS .invoke() collided with bridge');
-      assert(await svc.create('item') === 'arkts-create:item', 'ArkTS .create() collided with bridge');
-      assert(await svc.wait(5) === 'arkts-wait:5', 'ArkTS .wait() collided with bridge');
-      const map = await svc.makeMap();
-      assert(await map.get('k') === 'v', 'Real ArkTS Map.get() collided with bridge');
-      await map.set('m2', 'ok');
-      assert(await map.get('m2') === 'ok', 'Real ArkTS Map.set() collided with bridge');
+    // 2. Method-name collision freedom: ArkTS get/set/release/inspect/invoke/create/wait & Map.get/set.
+    const Service = await ark.use('CollidingService');
+    const svc = await Service.$new();
+    assert(svc.$className === 'CollidingService', 'Expected CollidingService $className');
+    assert(await svc.get('init') === 'ready', 'ArkTS .get() collided with bridge');
+    assert(await svc.set('k', 'v') === 'k=v', 'ArkTS .set() collided with bridge');
+    assert(await svc.get('k') === 'v', 'ArkTS .set() did not persist');
+    assert(await svc.release('done') === 'arkts-release:done', 'ArkTS .release() collided with bridge');
+    assert(await svc.inspect() === 'arkts-inspect:2', 'ArkTS .inspect() collided with bridge');
+    assert(await svc.invoke('ping') === 'arkts-invoke:ping', 'ArkTS .invoke() collided with bridge');
+    assert(await svc.create('item') === 'arkts-create:item', 'ArkTS .create() collided with bridge');
+    assert(await svc.wait(5) === 'arkts-wait:5', 'ArkTS .wait() collided with bridge');
+    const map = await svc.makeMap();
+    assert(await map.get('k') === 'v', 'Real ArkTS Map.get() collided with bridge');
+    await map.set('m2', 'ok');
+    assert(await map.get('m2') === 'ok', 'Real ArkTS Map.set() collided with bridge');
 
-      // 3. Reflection helpers: $instanceOf, $has, $delete, $keys, $dump, $super.
-      const Sub = await ark.use('HeapSubEntity');
-      const sub = await Sub.$new(7, 'hero');
-      assert(await sub.$instanceOf('HeapSubEntity') === true, '$instanceOf own class failed');
-      assert(await sub.$instanceOf('HeapOnlyEntity') === true, '$instanceOf parent class failed');
-      assert(await sub.$instanceOf('HeapFixtureBase') === true, '$instanceOf grandparent class failed');
-      assert(await sub.$instanceOf(Sub) === true, '$instanceOf constructor handle failed');
-      assert(await sub.$instanceOf('CollidingService') === false, '$instanceOf unrelated class should be false');
-      assert(await sub.describe() === 'sub:hero', 'Sub describe mismatch');
-      assert(await sub.$super.describe() === 'entity:37', '$super.describe() did not call HeapOnlyEntity.describe');
-      assert(await sub.$invokeSuper('describe', [], { depth: 3 }) === 'base', 'Explicit depth=3 super call failed');
-      await sub.$set('tempFlag', 123);
-      assert(await sub.$has('tempFlag', { ownOnly: true }) === true, '$has ownOnly failed');
-      const keys = await sub.$keys();
-      assert(keys.includes('tempFlag') && keys.includes('tag'), '$keys missed own properties');
-      assert(await sub.$delete('tempFlag') === true, '$delete failed');
-      assert(await sub.$has('tempFlag', { ownOnly: true }) === false, '$delete did not remove property');
-      const dumped = await sub.$dump({ depth: 2 });
-      assert(dumped.tag === 'hero' && dumped.marker === 'arkts-heap-only-7', '$dump did not snapshot fields');
-      const ownInspect = await sub.$inspect({ ownOnly: true, maxStringBytes: 512 });
-      assert(ownInspect.members.every(m => m.declaringDepth === 0), 'ownOnly inspect included prototype members');
-      assert(ownInspect.members.find(m => m.name === 'note')?.value?.length === 300, 'maxStringBytes override did not work');
+    // 3. Reflection helpers: $instanceOf, $has, $delete, $keys, $dump, $super.
+    const Sub = await ark.use('HeapSubEntity');
+    const sub = await Sub.$new(7, 'hero');
+    assert(await sub.$instanceOf('HeapSubEntity') === true, '$instanceOf own class failed');
+    assert(await sub.$instanceOf('HeapOnlyEntity') === true, '$instanceOf parent class failed');
+    assert(await sub.$instanceOf('HeapFixtureBase') === true, '$instanceOf grandparent class failed');
+    assert(await sub.$instanceOf(Sub) === true, '$instanceOf constructor handle failed');
+    assert(await sub.$instanceOf('CollidingService') === false, '$instanceOf unrelated class should be false');
+    assert(await sub.describe() === 'sub:hero', 'Sub describe mismatch');
+    assert(await sub.$super.describe() === 'entity:37', '$super.describe() did not call HeapOnlyEntity.describe');
+    assert(await sub.$invokeSuper('describe', [], { depth: 3 }) === 'base', 'Explicit depth=3 super call failed');
+    await sub.$set('tempFlag', 123);
+    assert(await sub.$has('tempFlag', { ownOnly: true }) === true, '$has ownOnly failed');
+    const keys = await sub.$keys();
+    assert(keys.includes('tempFlag') && keys.includes('tag'), '$keys missed own properties');
+    assert(await sub.$delete('tempFlag') === true, '$delete failed');
+    assert(await sub.$has('tempFlag', { ownOnly: true }) === false, '$delete did not remove property');
+    const dumped = await sub.$dump({ depth: 2 });
+    assert(dumped.tag === 'hero' && dumped.marker === 'arkts-heap-only-7', '$dump did not snapshot fields');
+    const ownInspect = await sub.$inspect({ ownOnly: true, maxStringBytes: 512 });
+    assert(ownInspect.members.every(m => m.declaringDepth === 0), 'ownOnly inspect included prototype members');
+    assert(ownInspect.members.find(m => m.name === 'note')?.value?.length === 300, 'maxStringBytes override did not work');
 
-      retainedSub = ark.retain(sub);
+    retainedSub = ark.retain(sub);
 
-      // 4. Rich marshaling: special numbers, BigInt, Uint8Array/ArrayBuffer, Date, RegExp, >64KiB strings & bytes, void->undefined.
-      const Rich = await ark.use('RichValueFixture');
-      assert(Number.isNaN(await Rich.echoNumber(NaN)), 'NaN round-trip failed');
-      assert(await Rich.echoNumber(Infinity) === Infinity, 'Infinity round-trip failed');
-      assert(await Rich.echoNumber(-Infinity) === -Infinity, '-Infinity round-trip failed');
-      assert(Object.is(await Rich.echoNumber(-0), -0), '-0 round-trip failed');
-      assert(await Rich.nextBigInt(900719925474099312345n) === 900719925474099312346n, 'BigInt round-trip failed');
-      assert(await Rich.sumBytes(new Uint8Array([10, 20, 30, 40])) === 100, 'Uint8Array argument failed');
-      assert(await Rich.arrayBufferLength(new Uint8Array([1, 2, 3]).buffer) === 3, 'ArrayBuffer argument failed');
-      assert(await Rich.dateEpoch(new Date(1700000000000)) === 1700000000000, 'Date argument failed');
-      assert(await Rich.testRegExp(/arkts-\d+/i, 'ARKTS-42') === true, 'RegExp argument failed');
-      assert(await Rich.returnVoid() === undefined, 'void return should preserve undefined');
+    // 4. Rich marshaling: special numbers, BigInt, Uint8Array/ArrayBuffer, Date, RegExp, >64KiB strings & bytes, void->undefined.
+    const Rich = await ark.use('RichValueFixture');
+    assert(Number.isNaN(await Rich.echoNumber(NaN)), 'NaN round-trip failed');
+    assert(await Rich.echoNumber(Infinity) === Infinity, 'Infinity round-trip failed');
+    assert(await Rich.echoNumber(-Infinity) === -Infinity, '-Infinity round-trip failed');
+    assert(Object.is(await Rich.echoNumber(-0), -0), '-0 round-trip failed');
+    assert(await Rich.nextBigInt(900719925474099312345n) === 900719925474099312346n, 'BigInt round-trip failed');
+    assert(await Rich.sumBytes(new Uint8Array([10, 20, 30, 40])) === 100, 'Uint8Array argument failed');
+    assert(await Rich.arrayBufferLength(new Uint8Array([1, 2, 3]).buffer) === 3, 'ArrayBuffer argument failed');
+    assert(await Rich.dateEpoch(new Date(1700000000000)) === 1700000000000, 'Date argument failed');
+    assert(await Rich.testRegExp(/arkts-\d+/i, 'ARKTS-42') === true, 'RegExp argument failed');
+    assert(await Rich.returnVoid() === undefined, 'void return should preserve undefined');
 
-      const largeText = await Rich.bigString(131072);
-      assert(largeText.length === 131072 && largeText[0] === 'Z', '128 KiB string transport failed');
+    const largeText = await Rich.bigString(131072);
+    assert(largeText.length === 131072 && largeText[0] === 'Z', '128 KiB string transport failed');
 
-      const liveBuf = await Rich.makeBytes(98304); // 96 KiB (> 64 KiB!)
-      assert(liveBuf.$kind === 'bytes' && liveBuf.$byteLength === 98304, 'LiveBytes metadata mismatch');
-      const raw = await liveBuf.$bytes();
-      assert(raw instanceof Uint8Array && raw.length === 98304 && raw[0] === 0 && raw[255] === 255 && raw[98303] === (98303 & 0xff),
-        'LiveBytes $bytes() read mismatch');
-      await liveBuf.$writeBytes(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), 100);
-      assert(await Rich.readByteAt(liveBuf, 100) === 0xde && await Rich.readByteAt(liveBuf, 103) === 0xef,
-        'LiveBytes $writeBytes() did not mutate ArkTS buffer in-place');
+    const liveBuf = await Rich.makeBytes(98304); // 96 KiB (> 64 KiB!)
+    assert(liveBuf.$kind === 'bytes' && liveBuf.$byteLength === 98304, 'LiveBytes metadata mismatch');
+    const raw = await liveBuf.$bytes();
+    assert(raw instanceof Uint8Array && raw.length === 98304 && raw[0] === 0 && raw[255] === 255 && raw[98303] === (98303 & 0xff),
+      'LiveBytes $bytes() read mismatch');
+    await liveBuf.$writeBytes(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), 100);
+    assert(await Rich.readByteAt(liveBuf, 100) === 0xde && await Rich.readByteAt(liveBuf, 103) === 0xef,
+      'LiveBytes $writeBytes() did not mutate ArkTS buffer in-place');
 
-      // 5. Structured BusinessError fidelity (sync throw + async rejection).
-      let syncErr;
-      try { await Rich.throwBusinessError(15500001, 'bad param'); } catch (e) { syncErr = e; }
-      assert(syncErr?.code === 'ARKTS_EXCEPTION' && syncErr.arktsName === 'BusinessError' &&
-        syncErr.arktsCode === '15500001' && typeof syncErr.arktsStack === 'string' && syncErr.arktsStack.length > 0,
-        'Sync BusinessError metadata missing: ' + JSON.stringify(syncErr));
+    // 5. Structured BusinessError fidelity (sync throw + async rejection).
+    let syncErr;
+    try { await Rich.throwBusinessError(15500001, 'bad param'); } catch (e) { syncErr = e; }
+    assert(syncErr?.code === 'ARKTS_EXCEPTION' && syncErr.arktsName === 'BusinessError' &&
+      syncErr.arktsCode === '15500001' && typeof syncErr.arktsStack === 'string' && syncErr.arktsStack.length > 0,
+      'Sync BusinessError metadata missing: ' + JSON.stringify(syncErr));
 
-      let asyncErr;
-      try { await Rich.rejectBusinessError(15500002, 'async fail'); } catch (e) { asyncErr = e; }
-      assert(asyncErr?.code === 'ARKTS_REJECTION' && asyncErr.arktsName === 'BusinessError' &&
-        asyncErr.arktsCode === '15500002' && typeof asyncErr.arktsStack === 'string' && asyncErr.arktsStack.length > 0,
-        'Async BusinessError metadata missing: ' + JSON.stringify(asyncErr));
+    let asyncErr;
+    try { await Rich.rejectBusinessError(15500002, 'async fail'); } catch (e) { asyncErr = e; }
+    assert(asyncErr?.code === 'ARKTS_REJECTION' && asyncErr.arktsName === 'BusinessError' &&
+      asyncErr.arktsCode === '15500002' && typeof asyncErr.arktsStack === 'string' && asyncErr.arktsStack.length > 0,
+      'Async BusinessError metadata missing: ' + JSON.stringify(asyncErr));
 
-      // 6. enumerateClasses filters & streaming stop.
-      const heapClasses = await ark.enumerateClasses('Heap*');
-      assert(heapClasses.some(t => t.name === 'HeapSubEntity') && heapClasses.some(t => t.name === 'HeapFixtureBase'),
-        'Glob enumerateClasses missed Heap* classes');
-      const streamed = [];
-      let streamDone = false;
-      await ark.enumerateClasses({
-        name: /^Heap/,
-        onMatch(t) { streamed.push(t.name); return 'stop'; },
-        onComplete() { streamDone = true; }
-      });
-      assert(streamed.length === 1 && streamDone === true, 'Streaming enumerateClasses stop failed');
-
-      // 7. Subclass choose + exact choose + limit + streaming choose early stop.
-      const Control = await ark.use('HeapFixtureControl');
-      await Control.allocate(3);
-      await Control.allocateSub(2);
-      try {
-        const exactBase = await ark.choose('HeapFixtureBase', { subclasses: false });
-        assert(exactBase.length === 0, 'Exact choose(HeapFixtureBase) should find 0 direct instances');
-
-        const polyBase = await ark.choose('HeapFixtureBase', { subclasses: true });
-        assert(polyBase.length >= 5, 'Subclass choose(HeapFixtureBase) expected >= 5 instances, got ' + polyBase.length);
-        assert(polyBase.some(o => o.$className === 'HeapOnlyEntity') &&
-          polyBase.some(o => o.$className === 'HeapSubEntity'),
-          'Subclass choose did not report runtime subclass names');
-
-        const exactEntity = await ark.choose('HeapOnlyEntity', { subclasses: false });
-        assert(exactEntity.length >= 3 && exactEntity.every(o => o.$className === 'HeapOnlyEntity'),
-          'Exact choose(HeapOnlyEntity) must return only HeapOnlyEntity instances, got ' +
-          JSON.stringify(exactEntity.map(o => o.$className)));
-
-        const exactSub = await ark.choose('HeapSubEntity', { subclasses: false });
-        assert(exactSub.length >= 2 && exactSub.every(o => o.$className === 'HeapSubEntity'),
-          'Exact choose(HeapSubEntity) expected >= 2 HeapSubEntity instances');
-
-        const polyEntity = await ark.choose('HeapOnlyEntity', { subclasses: true });
-        assert(polyEntity.length === exactEntity.length + exactSub.length,
-          `Subclass choose(HeapOnlyEntity) expected ${exactEntity.length + exactSub.length}, got ${polyEntity.length}`);
-
-        const limited = await ark.choose('HeapFixtureBase', { subclasses: true, limit: 2 });
-        assert(limited.length === 2, 'Limited choose expected 2, got ' + limited.length);
-
-        const visited = [];
-        let chooseDone = false;
-        await ark.choose('HeapOnlyEntity', {
-          subclasses: false,
-          onMatch(obj) {
-            visited.push(obj.$id);
-            if (visited.length === 2) return 'stop';
-          },
-          onComplete() { chooseDone = true; }
-        });
-        assert(visited.length === 2 && chooseDone === true, 'Streaming choose with stop failed');
-      } finally {
-        await Control.clearSub();
-      }
-
-      return { collisionFree: true, superVerified: true, richTypes: true, bytes96KiB: true, string128KiB: true,
-        businessError: true, subclassChoose: true };
+    // 6. enumerateClasses filters & streaming stop.
+    const heapClasses = await ark.enumerateClasses('Heap*');
+    assert(heapClasses.some(t => t.name === 'HeapSubEntity') && heapClasses.some(t => t.name === 'HeapFixtureBase'),
+      'Glob enumerateClasses missed Heap* classes');
+    const streamed = [];
+    let streamDone = false;
+    await ark.enumerateClasses({
+      name: /^Heap/,
+      onMatch(t) { streamed.push(t.name); return 'stop'; },
+      onComplete() { streamDone = true; }
     });
+    assert(streamed.length === 1 && streamDone === true, 'Streaming enumerateClasses stop failed');
 
-    // After ArkTS.perform exits, ONLY retainedSub should remain live!
-    assert(await retainedSub.describe() === 'sub:hero', 'Retained handle did not survive perform()');
-    const afterPerformCaps = await ArkTS.capabilities();
-    assert(afterPerformCaps.liveObjectHandles === 1,
-      'Expected exactly 1 retained liveObjectHandle after perform(), got ' + afterPerformCaps.liveObjectHandles);
-    await retainedSub.$release();
-    const cleanCaps = await ArkTS.capabilities();
-    assert(cleanCaps.liveObjectHandles === 0,
-      'Expected 0 liveObjectHandles after releasing retained handle, got ' + cleanCaps.liveObjectHandles);
+    // 7. Subclass choose + exact choose + limit + streaming choose early stop.
+    const Control = await ark.use('HeapFixtureControl');
+    await Control.allocate(3);
+    await Control.allocateSub(2);
+    try {
+      const exactBase = await ark.choose('HeapFixtureBase', { subclasses: false });
+      assert(exactBase.length === 0, 'Exact choose(HeapFixtureBase) should find 0 direct instances');
 
-    // 8. Verify Script.bindWeak auto-GC cleanup when an unscoped handle is dropped.
-    let weakAutoReleased = false;
-    if (typeof gc === 'function') {
-      await (async () => {
-        const g = await ArkTS.global();
-        assert(g.$id > 0, 'Expected valid global handle');
-      })();
-      gc();
-      const deadline = Date.now() + 2000;
-      while (Date.now() < deadline) {
-        if ((await ArkTS.capabilities()).liveObjectHandles === 0) {
-          weakAutoReleased = true;
-          break;
-        }
-        await new Promise(resolve => setTimeout(resolve, 20));
-      }
-      assert(weakAutoReleased, 'Dropped handle was not auto-reaped by Script.bindWeak after gc()');
+      const polyBase = await ark.choose('HeapFixtureBase', { subclasses: true });
+      assert(polyBase.length >= 5, 'Subclass choose(HeapFixtureBase) expected >= 5 instances, got ' + polyBase.length);
+      assert(polyBase.some(o => o.$className === 'HeapOnlyEntity') &&
+        polyBase.some(o => o.$className === 'HeapSubEntity'),
+        'Subclass choose did not report runtime subclass names');
+
+      const exactEntity = await ark.choose('HeapOnlyEntity', { subclasses: false });
+      assert(exactEntity.length >= 3 && exactEntity.every(o => o.$className === 'HeapOnlyEntity'),
+        'Exact choose(HeapOnlyEntity) must return only HeapOnlyEntity instances, got ' +
+        JSON.stringify(exactEntity.map(o => o.$className)));
+
+      const exactSub = await ark.choose('HeapSubEntity', { subclasses: false });
+      assert(exactSub.length >= 2 && exactSub.every(o => o.$className === 'HeapSubEntity'),
+        'Exact choose(HeapSubEntity) expected >= 2 HeapSubEntity instances');
+
+      const polyEntity = await ark.choose('HeapOnlyEntity', { subclasses: true });
+      assert(polyEntity.length === exactEntity.length + exactSub.length,
+        `Subclass choose(HeapOnlyEntity) expected ${exactEntity.length + exactSub.length}, got ${polyEntity.length}`);
+
+      const limited = await ark.choose('HeapFixtureBase', { subclasses: true, limit: 2 });
+      assert(limited.length === 2, 'Limited choose expected 2, got ' + limited.length);
+
+      const visited = [];
+      let chooseDone = false;
+      await ark.choose('HeapOnlyEntity', {
+        subclasses: false,
+        onMatch(obj) {
+          visited.push(obj.$id);
+          if (visited.length === 2) return 'stop';
+        },
+        onComplete() { chooseDone = true; }
+      });
+      assert(visited.length === 2 && chooseDone === true, 'Streaming choose with stop failed');
+    } finally {
+      await Control.clearSub();
     }
 
-    return { ...performSummary, performScopedCleanup: true, retainedSurvived: true, weakAutoReleased };
-  } finally {
-    ArkTS.close();
+    return { collisionFree: true, superVerified: true, richTypes: true, bytes96KiB: true, string128KiB: true,
+      businessError: true, subclassChoose: true };
+  });
+
+  // After ArkTS.perform exits, ONLY retainedSub should remain live!
+  assert(await retainedSub.describe() === 'sub:hero', 'Retained handle did not survive perform()');
+  const afterPerformCaps = await ArkTS.capabilities();
+  assert(afterPerformCaps.liveObjectHandles === 1,
+    'Expected exactly 1 retained liveObjectHandle after perform(), got ' + afterPerformCaps.liveObjectHandles);
+  await retainedSub.$release();
+  const cleanCaps = await ArkTS.capabilities();
+  assert(cleanCaps.liveObjectHandles === 0,
+    'Expected 0 liveObjectHandles after releasing retained handle, got ' + cleanCaps.liveObjectHandles);
+
+  // 8. Verify Script.bindWeak auto-GC cleanup when an unscoped handle is dropped.
+  let weakAutoReleased = false;
+  if (typeof gc === 'function') {
+    await (async () => {
+      const g = await ArkTS.global();
+      assert(g.$id > 0, 'Expected valid global handle');
+    })();
+    gc();
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if ((await ArkTS.capabilities()).liveObjectHandles === 0) {
+        weakAutoReleased = true;
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert(weakAutoReleased, 'Dropped handle was not auto-reaped by Script.bindWeak after gc()');
   }
+
+  return { ...performSummary, performScopedCleanup: true, retainedSurvived: true, weakAutoReleased };
 };
 
 rpc.exports.runtimeDiscovery = async function () {
@@ -492,91 +488,86 @@ rpc.exports.runtimeDiscovery = async function () {
     assert(err?.code === code, 'Expected error ' + code + ', got ' + err);
   }
 
-  ArkTS.configure({ timeout: 20000 });
-  try {
-    const caps = await ArkTS.capabilities();
-    assert(caps.runtimeClassDiscovery === true, 'Expected runtimeClassDiscovery=true');
-    assert(caps.runtimeModuleDiscovery === true, 'Expected runtimeModuleDiscovery=true');
-    assert(caps.runtimeModuleExports === true, 'Expected runtimeModuleExports=true');
+  const caps = await ArkTS.capabilities();
+  assert(caps.runtimeClassDiscovery === true, 'Expected runtimeClassDiscovery=true');
+  assert(caps.runtimeModuleDiscovery === true, 'Expected runtimeModuleDiscovery=true');
+  assert(caps.runtimeModuleExports === true, 'Expected runtimeModuleExports=true');
 
-    // 1. Confirm EntryAbility and Index are NOT explicitly registered.
-    const registered = await ArkTS.enumerateClasses({ source: 'registered' });
-    assert(!registered.some(c => c.name === 'EntryAbility'), 'EntryAbility must not be pre-registered');
-    assert(!registered.some(c => c.name === 'Index'), 'Index must not be pre-registered');
+  // 1. Confirm EntryAbility and Index are NOT explicitly registered.
+  const registered = await ArkTS.enumerateClasses({ source: 'registered' });
+  assert(!registered.some(c => c.name === 'EntryAbility'), 'EntryAbility must not be pre-registered');
+  assert(!registered.some(c => c.name === 'Index'), 'Index must not be pre-registered');
 
-    // 2. Full runtime scan discovers unregistered App classes, @Entry struct, and framework classes.
-    const runtime = await ArkTS.enumerateClasses({ source: 'runtime' });
-    assert(runtime.length > registered.length, 'Expected runtime scan to discover unloaded-catalog classes');
-    const abilityMeta = runtime.find(c => c.name === 'EntryAbility' && c.module === 'entry');
-    const indexMeta = runtime.find(c => c.name === 'Index' && c.module === 'entry');
-    const viewPuMeta = runtime.find(c => c.name === 'ViewPU');
-    assert(abilityMeta?.source === 'vm-runtime' && abilityMeta.file === 'ets/entryability/EntryAbility',
-      'Missing unregistered EntryAbility in runtime scan: ' + JSON.stringify(abilityMeta));
-    assert(indexMeta?.source === 'vm-runtime' && indexMeta.file === 'ets/pages/Index',
-      'Missing unregistered Index in runtime scan: ' + JSON.stringify(indexMeta));
-    assert(viewPuMeta?.source === 'vm-runtime', 'Missing ArkUI framework class ViewPU in runtime scan');
+  // 2. Full runtime scan discovers unregistered App classes, @Entry struct, and framework classes.
+  const runtime = await ArkTS.enumerateClasses({ source: 'runtime' });
+  assert(runtime.length > registered.length, 'Expected runtime scan to discover unloaded-catalog classes');
+  const abilityMeta = runtime.find(c => c.name === 'EntryAbility' && c.module === 'entry');
+  const indexMeta = runtime.find(c => c.name === 'Index' && c.module === 'entry');
+  const viewPuMeta = runtime.find(c => c.name === 'ViewPU');
+  assert(abilityMeta?.source === 'vm-runtime' && abilityMeta.file === 'ets/entryability/EntryAbility',
+    'Missing unregistered EntryAbility in runtime scan: ' + JSON.stringify(abilityMeta));
+  assert(indexMeta?.source === 'vm-runtime' && indexMeta.file === 'ets/pages/Index',
+    'Missing unregistered Index in runtime scan: ' + JSON.stringify(indexMeta));
+  assert(viewPuMeta?.source === 'vm-runtime', 'Missing ArkUI framework class ViewPU in runtime scan');
 
-    // 3. Merged enumerateClasses deduplicates registered + runtime classes cleanly.
-    const merged = await ArkTS.enumerateClasses();
-    const taskEntries = merged.filter(c => c.name === 'Task' && c.module === 'entry');
-    assert(taskEntries.length === 1 && taskEntries[0].recordName?.endsWith('/entry/ets/model/TaskStore'),
-      'Registered Task was not deduplicated/enriched with runtime recordName: ' + JSON.stringify(taskEntries));
+  // 3. Merged enumerateClasses deduplicates registered + runtime classes cleanly.
+  const merged = await ArkTS.enumerateClasses();
+  const taskEntries = merged.filter(c => c.name === 'Task' && c.module === 'entry');
+  assert(taskEntries.length === 1 && taskEntries[0].recordName?.endsWith('/entry/ets/model/TaskStore'),
+    'Registered Task was not deduplicated/enriched with runtime recordName: ' + JSON.stringify(taskEntries));
 
-    // 4. Use & choose unregistered classes directly via ArkTS.classes / use() / choose() / ViewPU subclasses.
-    const summary = await ArkTS.perform(async ark => {
-      const EntryAbility = await ark.classes.EntryAbility;
-      assert(EntryAbility.$className === 'EntryAbility', 'ArkTS.classes.EntryAbility mismatch');
-      const abilities = await ark.choose('EntryAbility');
-      assert(abilities.length === 1, 'Expected 1 live EntryAbility, got ' + abilities.length);
-      assert(await abilities[0].$get('gadgetEnabled') === true, 'EntryAbility.gadgetEnabled mismatch');
-      assert(await abilities[0].$instanceOf('EntryAbility') === true, 'EntryAbility $instanceOf failed');
+  // 4. Use & choose unregistered classes directly via ArkTS.classes / use() / choose() / ViewPU subclasses.
+  const summary = await ArkTS.perform(async ark => {
+    const EntryAbility = await ark.classes.EntryAbility;
+    assert(EntryAbility.$className === 'EntryAbility', 'ArkTS.classes.EntryAbility mismatch');
+    const abilities = await ark.choose('EntryAbility');
+    assert(abilities.length === 1, 'Expected 1 live EntryAbility, got ' + abilities.length);
+    assert(await abilities[0].$get('gadgetEnabled') === true, 'EntryAbility.gadgetEnabled mismatch');
+    assert(await abilities[0].$instanceOf('EntryAbility') === true, 'EntryAbility $instanceOf failed');
 
-      const IndexCtor = await ark.classes.Index;
-      assert(IndexCtor.$className === 'Index', 'ArkTS.classes.Index mismatch');
-      const pages = await ark.choose('Index');
-      assert(pages.length === 1, 'Expected 1 live Index page without registration, got ' + pages.length);
-      assert(await pages[0].$instanceOf('ViewPU') === true, 'Index should be instanceOf ViewPU');
+    const IndexCtor = await ark.classes.Index;
+    assert(IndexCtor.$className === 'Index', 'ArkTS.classes.Index mismatch');
+    const pages = await ark.choose('Index');
+    assert(pages.length === 1, 'Expected 1 live Index page without registration, got ' + pages.length);
+    assert(await pages[0].$instanceOf('ViewPU') === true, 'Index should be instanceOf ViewPU');
 
-      const views = await ark.choose('ViewPU');
-      assert(views.some(v => v.$className === 'Index'), 'Subclass choose(ViewPU) did not include live Index');
+    const views = await ark.choose('ViewPU');
+    assert(views.some(v => v.$className === 'Index'), 'Subclass choose(ViewPU) did not include live Index');
 
-      // 5. Enumerate loaded ES modules and inspect live exports (named, default, and @ohos kit).
-      const modules = await ark.enumerateModules();
-      assert(modules.some(m => m.file === 'ets/entryability/EntryAbility'), 'Missing EntryAbility module');
-      assert(modules.some(m => m.file === 'ets/model/TaskStore'), 'Missing TaskStore module');
-      assert(modules.some(m => m.file === 'ets/pages/Index'), 'Missing Index module');
-      assert(modules.some(m => m.recordName === '@ohos:app.ability.UIAbility'), 'Missing @ohos UIAbility module');
+    // 5. Enumerate loaded ES modules and inspect live exports (named, default, and @ohos kit).
+    const modules = await ark.enumerateModules();
+    assert(modules.some(m => m.file === 'ets/entryability/EntryAbility'), 'Missing EntryAbility module');
+    assert(modules.some(m => m.file === 'ets/model/TaskStore'), 'Missing TaskStore module');
+    assert(modules.some(m => m.file === 'ets/pages/Index'), 'Missing Index module');
+    assert(modules.some(m => m.recordName === '@ohos:app.ability.UIAbility'), 'Missing @ohos UIAbility module');
 
-      const abilityMod = await ark.module('EntryAbility');
-      const abilityDefault = await abilityMod.$get('default');
-      assert(await abilityDefault.$sameObject(EntryAbility) === true, 'EntryAbility default export identity mismatch');
+    const abilityMod = await ark.module('EntryAbility');
+    const abilityDefault = await abilityMod.$get('default');
+    assert(await abilityDefault.$sameObject(EntryAbility) === true, 'EntryAbility default export identity mismatch');
 
-      const taskMod = await ark.module('TaskStore');
-      const taskModKeys = await taskMod.$keys();
-      assert(taskModKeys.includes('Task') && taskModKeys.includes('TaskStore'),
-        'Unexpected TaskStore module keys: ' + JSON.stringify(taskModKeys));
-      const TaskStoreExport = await taskMod.$get('TaskStore');
-      const loadedTasks = await TaskStoreExport.load();
-      assert(await loadedTasks.$get('length') >= 0, 'TaskStore.load() via module export failed');
+    const taskMod = await ark.module('TaskStore');
+    const taskModKeys = await taskMod.$keys();
+    assert(taskModKeys.includes('Task') && taskModKeys.includes('TaskStore'),
+      'Unexpected TaskStore module keys: ' + JSON.stringify(taskModKeys));
+    const TaskStoreExport = await taskMod.$get('TaskStore');
+    const loadedTasks = await TaskStoreExport.load();
+    assert(await loadedTasks.$get('length') >= 0, 'TaskStore.load() via module export failed');
 
-      await expectCode(() => ark.module('NonExistentModuleXYZ'), 'MODULE_NOT_FOUND');
+    await expectCode(() => ark.module('NonExistentModuleXYZ'), 'MODULE_NOT_FOUND');
 
-      return {
-        runtimeClassCount: runtime.length,
-        registeredClassCount: registered.length,
-        moduleCount: modules.length,
-        unregisteredEntryAbility: true,
-        unregisteredIndex: true,
-        viewPuSubclassCount: views.length,
-        moduleExportsVerified: true
-      };
-    });
+    return {
+      runtimeClassCount: runtime.length,
+      registeredClassCount: registered.length,
+      moduleCount: modules.length,
+      unregisteredEntryAbility: true,
+      unregisteredIndex: true,
+      viewPuSubclassCount: views.length,
+      moduleExportsVerified: true
+    };
+  });
 
-    const finalCaps = await ArkTS.capabilities();
-    assert(finalCaps.liveObjectHandles === 0,
-      'runtimeDiscovery leaked live handles: ' + finalCaps.liveObjectHandles);
-    return summary;
-  } finally {
-    ArkTS.close();
-  }
+  const finalCaps = await ArkTS.capabilities();
+  assert(finalCaps.liveObjectHandles === 0,
+    'runtimeDiscovery leaked live handles: ' + finalCaps.liveObjectHandles);
+  return summary;
 };

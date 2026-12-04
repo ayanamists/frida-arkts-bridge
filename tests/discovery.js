@@ -1,5 +1,7 @@
+import { Connection } from '../lib/connection.js';
+
 rpc.exports.discovery = async function (generation) {
-  const bridge = ArkTS.connect({ timeout: 20000 });
+  const bridge = new Connection({ timeout: 20000 });
   const records = [];
   function assert(value, message) { if (!value) throw new Error(message); }
   function equal(actual, expected, label) {
@@ -50,7 +52,7 @@ rpc.exports.discovery = async function (generation) {
   await call(method(instance, 'echo'), ['hello'], 'A:hello');
   await call(method(instance, 'echo', true), ['hello'], 'base:hello');
   await call(method(math, 'getterCount'), [], 0);
-  const foreign = ArkTS.connect();
+  const foreign = new Connection();
   await error(() => foreign.invokeDiscovered(privateInstance.id, [1]), 'METHOD_HANDLE_INVALID');
   foreign.close();
   await call(privateInstance, [2], 14);
@@ -70,7 +72,7 @@ rpc.exports.discovery = async function (generation) {
     await call(method(control, 'allocate'), [3], 3);
     const started = Date.now();
     const metadata = await bridge.captureHeapSnapshot();
-    const foreignHeap = ArkTS.connect();
+    const foreignHeap = new Connection();
     await error(() => foreignHeap.readHeapChunk(metadata.id, 0), 'SNAPSHOT_INVALID');
     foreignHeap.close();
     const snapshot = await bridge.loadHeapSnapshot(metadata);
@@ -88,7 +90,7 @@ rpc.exports.discovery = async function (generation) {
     equal(after.findObjects({ className: 'HeapOnlyEntity', ownProperty: 'marker' }).length, 0, 'released ArkTS instances absent after runtime heap GC');
     equal(snapshot.findObjects({ className: 'HeapOnlyEntity', ownProperty: 'marker' }).length, 3, 'old snapshot remains historical metadata');
     equal((await bridge.capabilities()).activeSnapshots, 0, 'snapshot files and descriptors released');
-    const orphaned = ArkTS.connect({ timeout: 20000 });
+    const orphaned = new Connection({ timeout: 20000 });
     const orphanedSnapshot = await orphaned.captureHeapSnapshot();
     equal((await bridge.capabilities()).activeSnapshots, 1, 'unread snapshot retained by its owner');
     orphaned.close();

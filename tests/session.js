@@ -1,5 +1,6 @@
-rpc.exports.arkts = async function (generation) {
-  const bridge = ArkTS.connect();
+import { Connection } from '../lib/connection.js';
+
+rpc.exports.arkts = generation => ArkTS.perform(async bridge => {
   const results = [];
   function assert(value, message) { if (!value) throw new Error(message); }
   function equal(actual, expected, label) {
@@ -59,14 +60,14 @@ rpc.exports.arkts = async function (generation) {
   await call('fixture.math', 'add', [20, 22], 42);
   const batch = await Promise.all(Array.from({ length: 24 }, (_, i) => bridge.invoke(method('fixture.math', 'add'), [i, 1])));
   equal(batch, Array.from({ length: 24 }, (_, i) => i + 1), '24 concurrent requests');
-  const second = ArkTS.connect();
+  const second = new Connection();
   equal((await bridge.capabilities()).activeSessions, 2, 'independent sessions');
   second.close();
   let closed;
   try { await second.enumerateMethods(); } catch (error) { closed = error; }
   assert(closed && closed.code === 'SESSION_CLOSED', 'closed session remained usable');
   equal((await bridge.capabilities()).activeSessions, 1, 'explicit close released native session');
-  const cancelledSession = ArkTS.connect();
+  const cancelledSession = new Connection();
   const cancelled = Array.from({ length: 16 }, () => cancelledSession.invoke(method('fixture.math', 'add'), [1, 2])
     .then(() => 'unexpected-success', error => error.code));
   cancelledSession.close();
@@ -74,8 +75,5 @@ rpc.exports.arkts = async function (generation) {
   const afterCancellation = await bridge.capabilities();
   equal(afterCancellation.activeSessions, 1, 'cancelled session released');
   equal(afterCancellation.pendingRequests, 1, 'only the current capability query retains a ticket');
-  // Keep this connection reachable until script unload; the following script
-  // generation verifies that Script.bindWeak closed its native session.
-  globalThis.fixtureBridge = bridge;
   return { passed: true, capabilities, methods, results, policy: Process.codeSigningPolicy };
-};
+});

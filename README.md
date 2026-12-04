@@ -55,11 +55,9 @@ registered App roots.
 Load `build/index.js` into a Frida script, or bundle its CommonJS export. Then:
 
 ```js
-const bridge = ArkTS.connect();
-const methods = await bridge.enumerateMethods();
+const methods = await ArkTS.enumerateMethods();
 const target = methods.find(m => m.root === 'app.calculator' && m.name === 'add');
-const value = await bridge.invoke(target.id, [20, 22]); // 42
-bridge.close();
+const value = await ArkTS.invoke(target.id, [20, 22]); // 42
 ```
 
 Use an async function or RPC export for this snippet. Method identities include
@@ -75,11 +73,11 @@ are also available. `$global` is the registering NAPI environment's global
 object, not an index of every module or VM in the process.
 
 ```js
-const roots = await bridge.enumerateRoots();
-const discovered = await bridge.discoverMethods('app.calculator');
+const roots = await ArkTS.enumerateRoots();
+const discovered = await ArkTS.discoverMethods('app.calculator');
 const method = discovered.methods.find(m => m.name === 'somePrivateMethod');
-const result = await bridge.invokeDiscovered(method.id, [42]);
-await bridge.releaseDiscovered(method.id);
+const result = await ArkTS.invokeDiscovered(method.id, [42]);
+await ArkTS.releaseDiscovered(method.id);
 ```
 
 Discovery uses all own string property names and property descriptors on the
@@ -100,7 +98,7 @@ signatures. Object or Promise returns are explicitly rejected.
 
 Discovered handles retain the receiver and the function observed at discovery
 time; they do not follow a later property replacement. They belong to one
-bridge session and expire on release, close or script unload. Failed discovery
+script and expire on release or script unload. Failed discovery
 rolls back new references. Limits are eight prototype levels, 1,024 own keys
 per level, 64 returned methods per call and 256 outstanding method handles.
 Truncation is reported explicitly. Discoveries are not hooks.
@@ -127,7 +125,7 @@ release or cleanup. This is not an arbitrary file-read API. Each file is
 limited to 32 MiB, with at most four retained snapshots.
 
 ```js
-const heap = await bridge.takeHeapSnapshot();
+const heap = await ArkTS.takeHeapSnapshot();
 const objects = heap.findObjects({ className: 'SomeClass', ownProperty: 'field' });
 const edges = heap.properties(objects[0]);
 const functions = heap.findFunctions({ nameIncludes: 'SomeFile.ts#privateMethod(' });
@@ -155,8 +153,7 @@ interpreted as memory addresses.
 ready under `code_signing: "required"` without opening a session.
 
 `ArkTS.choose('Foo')` and `ArkTS.choose({ name: 'Foo' })` submit the same type
-selector using the script's default bridge connection. An explicit connection
-also accepts either form through `bridge.choose(selector, options)`.
+selector. Each script initializes its bridge on first use.
 
 `module` optionally narrows the selector to a HarmonyOS application module
 such as `entry`. `file` optionally narrows it to the declaring source file.
@@ -203,7 +200,7 @@ own data fields in a single round-trip without evaluating getters.
 Handles created inside `ArkTS.perform(async ark => { ... })` are batch-released
 automatically when the scope exits unless preserved with `object.$retain()` or
 `ArkTS.retain(object)`. Each handle also binds `Script.bindWeak` to queue
-native reference cleanup on GC. Explicit `$release()` or `close()` invalidates
+native reference cleanup on GC. Explicit `$release()` invalidates the handle
 immediately; subsequent operations fail with `OBJECT_HANDLE_INVALID`.
 
 On Mate 70 firmware `6.1.0.135(SP8C00E120R9P8)`, the App packages the
@@ -303,7 +300,7 @@ owning VM; `$instanceOf(target)` checks prototype ancestry.
 Object-layer marshaling supports finite numbers, `NaN`, `Infinity`, `-Infinity`,
 `-0`, `BigInt`, `Uint8Array` / `ArrayBuffer` / `TypedArray` / `DataView`, `Date`,
 `RegExp`, `null`, `undefined`, live references, callbacks, plain arrays, and
-plain records. Registered M2A signatures through `bridge.invoke(id, args)`
+plain records. Registered M2A signatures through `ArkTS.invoke(id, args)`
 continue to enforce the declared scalar subset.
 
 ## Promises and callbacks
@@ -339,9 +336,7 @@ closure, inline hook, LLDB bootstrap, or executable-memory allocation is used
 by this layer. `lastExecution` exposes the submission, registration and
 execution thread IDs for diagnostics.
 
-`close()` immediately closes the native session, releases its tickets and
-rejects pending JS Promises. `Script.bindWeak` also closes the native session
-when the script is unloaded or its connection is collected. Queued work whose
+On script unload, `Script.bindWeak` closes the native session and releases its tickets. Queued work whose
 ticket has been released is skipped. A method that has already started cannot
 be interrupted or rolled back, including after a timeout. NAPI environment
 teardown invalidates sessions, releases receiver references and aborts the
